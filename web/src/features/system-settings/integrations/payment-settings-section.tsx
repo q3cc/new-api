@@ -146,6 +146,7 @@ const paymentSchema = z.object({
       })
     }
   }),
+  IOSPaymentEnabled: z.boolean(),
   StripeApiSecret: z.string(),
   StripeWebhookSecret: z.string(),
   StripePriceId: z.string(),
@@ -441,6 +442,7 @@ export function PaymentSettingsSection({
       ),
       AmountOptions: values.AmountOptions.trim(),
       AmountDiscount: values.AmountDiscount.trim(),
+      IOSPaymentEnabled: values.IOSPaymentEnabled,
       StripeApiSecret: values.StripeApiSecret.trim(),
       StripeWebhookSecret: values.StripeWebhookSecret.trim(),
       StripePriceId: values.StripePriceId.trim(),
@@ -485,6 +487,7 @@ export function PaymentSettingsSection({
       PayMethods: initialRef.current.PayMethods.trim(),
       AmountOptions: initialRef.current.AmountOptions.trim(),
       AmountDiscount: initialRef.current.AmountDiscount.trim(),
+      IOSPaymentEnabled: initialRef.current.IOSPaymentEnabled,
       StripeApiSecret: initialRef.current.StripeApiSecret.trim(),
       StripeWebhookSecret: initialRef.current.StripeWebhookSecret.trim(),
       StripePriceId: initialRef.current.StripePriceId.trim(),
@@ -559,6 +562,13 @@ export function PaymentSettingsSection({
       updates.push({
         key: 'payment_setting.amount_discount',
         value: sanitized.AmountDiscount,
+      })
+    }
+
+    if (sanitized.IOSPaymentEnabled !== initial.IOSPaymentEnabled) {
+      updates.push({
+        key: 'payment_setting.ios_payment_enabled',
+        value: sanitized.IOSPaymentEnabled,
       })
     }
 
@@ -1151,6 +1161,29 @@ export function PaymentSettingsSection({
                         </FormDescription>
                         <FormMessage />
                       </FormItem>
+                    )}
+                  />
+
+                  <FormField
+                    control={form.control}
+                    name='IOSPaymentEnabled'
+                    render={({ field }) => (
+                      <SettingsSwitchItem className='md:col-span-2'>
+                        <SettingsSwitchContent>
+                          <FormLabel>{t('iOS payment cloud control')}</FormLabel>
+                          <FormDescription>
+                            {t(
+                              'When disabled, payment and top-up entries stay hidden on iOS. When enabled, iOS shows payment only after the user logs in.'
+                            )}
+                          </FormDescription>
+                        </SettingsSwitchContent>
+                        <FormControl>
+                          <Switch
+                            checked={field.value}
+                            onCheckedChange={field.onChange}
+                          />
+                        </FormControl>
+                      </SettingsSwitchItem>
                     )}
                   />
                 </div>

@@ -2094,6 +2094,8 @@
     "Discord ID is empty!": "Discord ID 為空！",
     "Discount": "優惠",
     "Discount map by recharge amount (JSON object)": "按儲值金額的折扣映射 (JSON 物件)",
+    "iOS payment cloud control": "iOS 支付雲控開關",
+    "When disabled, payment and top-up entries stay hidden on iOS. When enabled, iOS shows payment only after the user logs in.": "關閉時 iOS 端隱藏所有儲值與支付入口；開啟後 iOS 端僅在使用者登入後才顯示支付入口。",
     "Discount Rate": "折扣率",
     "Discount rate must be ≤ 1": "折扣率必須 ≤ 1",
     "Discount rate must be greater than 0": "折扣率必須大於 0",

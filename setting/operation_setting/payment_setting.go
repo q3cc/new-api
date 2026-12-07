@@ -9,8 +9,9 @@ import (
 )
 
 type PaymentSetting struct {
-	AmountOptions  []int           `json:"amount_options"`
-	AmountDiscount map[int]float64 `json:"amount_discount"` // 充值金额对应的折扣，例如 100 元 0.9 表示 100 元充值享受 9 折优惠
+	AmountOptions     []int           `json:"amount_options"`
+	AmountDiscount    map[int]float64 `json:"amount_discount"`     // 充值金额对应的折扣，例如 100 元 0.9 表示 100 元充值享受 9 折优惠
+	IOSPaymentEnabled bool            `json:"ios_payment_enabled"` // iOS 端支付云控开关，默认关闭，开启且登录后 iOS 端才显示支付入口
 
 	ComplianceConfirmed    bool   `json:"compliance_confirmed"`
 	ComplianceTermsVersion string `json:"compliance_terms_version"`

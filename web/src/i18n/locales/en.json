@@ -2094,6 +2094,8 @@
     "Discord ID is empty!": "Discord ID is empty!",
     "Discount": "Discount",
     "Discount map by recharge amount (JSON object)": "Discount map by recharge amount (JSON object)",
+    "iOS payment cloud control": "iOS payment cloud control",
+    "When disabled, payment and top-up entries stay hidden on iOS. When enabled, iOS shows payment only after the user logs in.": "When disabled, payment and top-up entries stay hidden on iOS. When enabled, iOS shows payment only after the user logs in.",
     "Discount Rate": "Discount Rate",
     "Discount rate must be ≤ 1": "Discount rate must be ≤ 1",
     "Discount rate must be greater than 0": "Discount rate must be greater than 0",
