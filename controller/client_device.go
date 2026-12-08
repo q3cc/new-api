@@ -74,6 +74,31 @@ func RefreshClientDeviceSession(c *gin.Context) {
 	writeClientDeviceLogin(c, login)
 }
 
+// EnrollClientDevice exchanges the login session a native client has just
+// completed (by password and any second step) for a device session bound to
+// its key. The exchanged session is revoked, so its refresh cookie is cleared.
+func EnrollClientDevice(c *gin.Context) {
+	setAuthNoStore(c)
+	identity, ok := requireBrowserSession(c)
+	if !ok {
+		return
+	}
+	var request service.ClientDeviceStartRequest
+	if !decodeClientDeviceRequest(c, &request) {
+		return
+	}
+	login, err := service.EnrollClientDevice(identity, request, c.ClientIP())
+	if err != nil {
+		writeClientDeviceError(c, err)
+		return
+	}
+	service.ClearRefreshCookie(c)
+	recordUserSecurityAudit(c, identity.UserID, "client_device.enroll", map[string]any{
+		"name": login.Device.Name, "platform": login.Device.Platform, "verified": login.Device.Verified,
+	})
+	writeClientDeviceLogin(c, login)
+}
+
 // GetClientDeviceAuthorization shows the signed-in user what is asking for
 // access before they approve it.
 func GetClientDeviceAuthorization(c *gin.Context) {
@@ -212,6 +237,8 @@ func writeClientDeviceError(c *gin.Context, err error) {
 		status, code, message = http.StatusBadRequest, "CLIENT_DEVICE_REQUEST_INVALID", "The request is invalid."
 	case errors.Is(err, service.ErrClientDeviceSignatureInvalid), errors.Is(err, service.ErrClientDeviceReplay):
 		status, code, message = http.StatusUnauthorized, "CLIENT_DEVICE_SIGNATURE_INVALID", "The device signature is invalid."
+	case errors.Is(err, service.ErrClientDeviceEnrollStale):
+		status, code, message = http.StatusUnauthorized, "CLIENT_DEVICE_ENROLL_STALE", "Sign in again to add this device."
 	case errors.Is(err, service.ErrClientDeviceLimit):
 		status, code, message = http.StatusConflict, "CLIENT_DEVICE_LIMIT", "You have authorized too many devices. Revoke one in Security & Access first."
 	case errors.Is(err, model.ErrClientDeviceAuthorizationNotFound), errors.Is(err, model.ErrClientDeviceAuthorizationClosed):

@@ -91,6 +91,7 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"GET /api/user/device-auth/requests/:user_code":          accessTokenSessionRule,
 	"POST /api/user/device-auth/requests/:user_code/approve": accessTokenSessionRule,
 	"POST /api/user/device-auth/requests/:user_code/deny":    accessTokenSessionRule,
+	"POST /api/user/device-auth/enroll":                      accessTokenSessionRule,
 	"GET /api/user/client-devices":                           accessTokenSessionRule,
 	"DELETE /api/user/client-devices/:id":                    accessTokenSessionRule,
 	// Synced chats belong to a signed-in client or browser, not to scripts.

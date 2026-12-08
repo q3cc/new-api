@@ -39,6 +39,9 @@ const (
 	// clientDeviceSignatureWindow is how far a signed timestamp may be from the
 	// server clock. Nonces are remembered for twice this long.
 	clientDeviceSignatureWindow = 5 * time.Minute
+	// ClientDeviceEnrollWindow is how old a login session may be when a client
+	// exchanges it for a device session (EnrollClientDevice).
+	ClientDeviceEnrollWindow = 5 * time.Minute
 
 	clientDeviceUserCodeAlphabet = "BCDFGHJKLMNPQRSTVWXZ"
 	clientDeviceUserCodeLength   = 8
@@ -52,6 +55,7 @@ var (
 	ErrClientDeviceSignatureInvalid = errors.New("client device signature is invalid")
 	ErrClientDeviceReplay           = errors.New("client device request was already used")
 	ErrClientDeviceLimit            = errors.New("client device limit reached")
+	ErrClientDeviceEnrollStale      = errors.New("client device enrollment needs a fresh login")
 	ErrClientDevicePending          = errors.New("authorization_pending")
 	ErrClientDeviceSlowDown         = errors.New("slow_down")
 	ErrClientDeviceExpired          = errors.New("expired_token")
@@ -118,16 +122,25 @@ type ClientDeviceAuthorizationView struct {
 	ExpiresAt  int64  `json:"expires_at"`
 }
 
-func StartClientDeviceAuthorization(request ClientDeviceStartRequest, ip, userAgent string) (*ClientDeviceStartResult, error) {
-	if !operation_setting.GetClientDeviceSetting().Enabled {
-		return nil, ErrClientDeviceDisabled
-	}
+// normalizeClientDeviceIdentity trims the client's description of itself and
+// checks it is complete.
+func normalizeClientDeviceIdentity(request *ClientDeviceStartRequest) error {
 	request.ClientName = truncateRunes(strings.TrimSpace(request.ClientName), 128)
 	request.Platform = strings.ToLower(strings.TrimSpace(request.Platform))
 	request.AppVersion = strings.TrimSpace(request.AppVersion)
 	if request.ClientName == "" || !slices.Contains(ClientDevicePlatforms, request.Platform) ||
 		request.AppVersion == "" || len(request.AppVersion) > 32 {
-		return nil, ErrClientDeviceRequestInvalid
+		return ErrClientDeviceRequestInvalid
+	}
+	return nil
+}
+
+func StartClientDeviceAuthorization(request ClientDeviceStartRequest, ip, userAgent string) (*ClientDeviceStartResult, error) {
+	if !operation_setting.GetClientDeviceSetting().Enabled {
+		return nil, ErrClientDeviceDisabled
+	}
+	if err := normalizeClientDeviceIdentity(&request); err != nil {
+		return nil, err
 	}
 	message := clientDeviceMessage("client-device-authorize", request.ClientDeviceSignedFields,
 		request.Platform, request.AppVersion, request.ClientName, request.PublicKey)
@@ -251,33 +264,97 @@ func ExchangeClientDeviceCode(request ClientDeviceTokenRequest, ip string) (*Cli
 		return nil, ErrClientDeviceExpired
 	}
 
-	deviceID, err := randomToken(16)
-	if err != nil {
-		return nil, err
-	}
-	device := &model.ClientDevice{
+	return signInClientDevice(&model.ClientDevice{
 		UserId:     authorization.UserId,
-		DeviceId:   deviceID,
 		Name:       authorization.ClientName,
 		Platform:   authorization.Platform,
 		AppVersion: authorization.AppVersion,
 		PublicKey:  authorization.PublicKey,
 		Verified:   authorization.Verified,
-		Status:     model.ClientDeviceStatusActive,
-		CreatedAt:  now.Unix(),
-		LastUsedAt: now.Unix(),
-		LastIP:     truncateAuthMetadata(ip, 64),
+	}, ip, now)
+}
+
+// EnrollClientDevice turns a login session the client has just completed
+// itself (password, two-step verification, human check: every step of the
+// site's login policy) into a device session bound to the client's key. The
+// client then keeps a refresh token that only works together with that key and
+// needs no cookie, so it can talk to any of the site's domains.
+//
+// Only a fresh session may be exchanged, and only once: it is revoked before the
+// device session is issued. An access token taken later from a running session
+// therefore cannot mint long-lived device credentials.
+func EnrollClientDevice(identity AuthIdentity, request ClientDeviceStartRequest, ip string) (*ClientDeviceLogin, error) {
+	if !operation_setting.GetClientDeviceSetting().Enabled {
+		return nil, ErrClientDeviceDisabled
 	}
-	bundle, err := CreateLoginSession(authorization.UserId, "client_device", ip, clientDeviceUserAgent(device))
+	if err := normalizeClientDeviceIdentity(&request); err != nil {
+		return nil, err
+	}
+	message := clientDeviceMessage("client-device-enroll", request.ClientDeviceSignedFields,
+		identity.SessionID, request.Platform, request.AppVersion, request.ClientName, request.PublicKey)
+	if err := verifyClientDeviceProof(request.PublicKey, request.ClientDeviceSignedFields, message); err != nil {
+		return nil, err
+	}
+	now := time.Now()
+	session, err := model.GetUserSessionCached(identity.SessionID)
+	if err != nil {
+		return nil, ErrLoginSessionRevoked
+	}
+	if session.UserID != identity.UserID || session.Status != model.UserSessionStatusActive || session.RevokedAt != 0 ||
+		session.ExpiresAt <= now.Unix() {
+		return nil, ErrLoginSessionRevoked
+	}
+	if session.LoginMethod == "client_device" || now.Unix()-session.CreatedAt > int64(ClientDeviceEnrollWindow/time.Second) {
+		return nil, ErrClientDeviceEnrollStale
+	}
+	count, err := model.CountActiveClientDevices(identity.UserID, now.Unix())
+	if err != nil {
+		return nil, err
+	}
+	if count >= int64(operation_setting.GetClientDeviceSetting().MaxDevicesPerUser) {
+		return nil, ErrClientDeviceLimit
+	}
+	revoked, err := model.RevokeUserSession(identity.UserID, identity.SessionID, "client_device_enrolled")
+	if err != nil {
+		return nil, err
+	}
+	if !revoked {
+		// Revoked meanwhile, or exchanged by a concurrent request.
+		return nil, ErrClientDeviceEnrollStale
+	}
+	return signInClientDevice(&model.ClientDevice{
+		UserId:     identity.UserID,
+		Name:       request.ClientName,
+		Platform:   request.Platform,
+		AppVersion: request.AppVersion,
+		PublicKey:  request.PublicKey,
+		Verified:   verifyClientBuildSignature(request.BuildSignature, message),
+	}, ip, now)
+}
+
+// signInClientDevice creates a device's own login session and the device
+// record bound to it. `device` carries the user, the client's description and
+// its public key.
+func signInClientDevice(device *model.ClientDevice, ip string, now time.Time) (*ClientDeviceLogin, error) {
+	deviceID, err := randomToken(16)
+	if err != nil {
+		return nil, err
+	}
+	device.DeviceId = deviceID
+	device.Status = model.ClientDeviceStatusActive
+	device.CreatedAt = now.Unix()
+	device.LastUsedAt = now.Unix()
+	device.LastIP = truncateAuthMetadata(ip, 64)
+	bundle, err := CreateLoginSession(device.UserId, "client_device", ip, clientDeviceUserAgent(device))
 	if err != nil {
 		return nil, err
 	}
 	device.SessionSID = bundle.Session.SID
 	if err := model.CreateClientDevice(device); err != nil {
-		_, _ = model.RevokeUserSession(authorization.UserId, bundle.Session.SID, "client_device_failed")
+		_, _ = model.RevokeUserSession(device.UserId, bundle.Session.SID, "client_device_failed")
 		return nil, err
 	}
-	user, err := model.GetSelfUserById(authorization.UserId)
+	user, err := model.GetSelfUserById(device.UserId)
 	if err != nil {
 		return nil, err
 	}

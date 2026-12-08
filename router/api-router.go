@@ -126,6 +126,7 @@ func SetApiRouter(router *gin.Engine) {
 				selfRoute.GET("/device-auth/requests/:user_code", middleware.UserCriticalRateLimit("client-device"), controller.GetClientDeviceAuthorization)
 				selfRoute.POST("/device-auth/requests/:user_code/approve", middleware.UserCriticalRateLimit("client-device"), controller.ApproveClientDeviceAuthorization)
 				selfRoute.POST("/device-auth/requests/:user_code/deny", middleware.UserCriticalRateLimit("client-device"), controller.DenyClientDeviceAuthorization)
+				selfRoute.POST("/device-auth/enroll", middleware.CriticalRateLimit(), anonymousRequestBodyLimit, controller.EnrollClientDevice)
 				selfRoute.GET("/client-devices", controller.ListClientDevices)
 				selfRoute.DELETE("/client-devices/:id", controller.RevokeClientDevice)
 				selfRoute.GET("/chat-sessions", controller.ListChatSyncSessions)

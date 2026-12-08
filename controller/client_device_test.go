@@ -136,6 +136,7 @@ func newClientDeviceTestEnv(t *testing.T, kind, dsn string) *clientDeviceTestEnv
 	selfRoute.GET("/device-auth/requests/:user_code", GetClientDeviceAuthorization)
 	selfRoute.POST("/device-auth/requests/:user_code/approve", ApproveClientDeviceAuthorization)
 	selfRoute.POST("/device-auth/requests/:user_code/deny", DenyClientDeviceAuthorization)
+	selfRoute.POST("/device-auth/enroll", EnrollClientDevice)
 	selfRoute.GET("/client-devices", ListClientDevices)
 	selfRoute.DELETE("/client-devices/:id", RevokeClientDevice)
 	selfRoute.GET("/chat-sessions", ListChatSyncSessions)
@@ -214,6 +215,68 @@ func (env *clientDeviceTestEnv) refresh(t *testing.T, key clientDeviceKey, devic
 	body["device_id"] = deviceID
 	body["refresh_token"] = refreshToken
 	return env.do(t, http.MethodPost, "/api/user/device-auth/refresh", "", body)
+}
+
+// enroll exchanges the session behind bearer for a device session; the proof
+// is signed over signedSID, which a genuine client sets to that session's id.
+func (env *clientDeviceTestEnv) enroll(t *testing.T, key clientDeviceKey, bearer, signedSID string) (int, map[string]any) {
+	t.Helper()
+	body := clientDeviceProof(t, key, "client-device-enroll", signedSID, "android", "1.3.0", "Lyra Box on Android", key.public)
+	body["client_name"] = "Lyra Box on Android"
+	body["platform"] = "android"
+	body["app_version"] = "1.3.0"
+	body["public_key"] = key.public
+	return env.do(t, http.MethodPost, "/api/user/device-auth/enroll", bearer, body)
+}
+
+// A client that signs in with a password exchanges the fresh session for a
+// device session once; the password session ends, and only the device key can
+// renew the new one, on any of the site's domains (no cookie involved).
+func TestClientDeviceEnrollAfterPasswordLogin(t *testing.T) {
+	runClientDeviceDialects(t, func(t *testing.T, env *clientDeviceTestEnv) {
+		key := newClientDeviceKey(t)
+
+		// The proof is bound to the session it exchanges.
+		status, response := env.enroll(t, key, env.userJWT, "another-session")
+		assert.Equal(t, http.StatusUnauthorized, status)
+		assert.Equal(t, "CLIENT_DEVICE_SIGNATURE_INVALID", response["code"])
+
+		status, response = env.enroll(t, key, env.userJWT, env.user.SessionID)
+		require.Equal(t, http.StatusOK, status, response)
+		login := response["data"].(map[string]any)
+		assert.Equal(t, "client_device", login["session"].(map[string]any)["login_method"])
+		assert.NotEmpty(t, login["refresh_token"])
+		device := login["device"].(map[string]any)
+		assert.Equal(t, "android", device["platform"])
+		assert.Equal(t, false, device["verified"], "no build signature, so not a verified client")
+
+		// The exchanged password session is over and cannot be exchanged again.
+		status, _ = env.do(t, http.MethodGet, "/api/user/client-devices", env.userJWT, nil)
+		assert.Equal(t, http.StatusUnauthorized, status)
+		status, _ = env.enroll(t, key, env.userJWT, env.user.SessionID)
+		assert.Equal(t, http.StatusUnauthorized, status)
+
+		// The device session is renewed with the device key, as after a browser authorization.
+		status, response = env.refresh(t, key, device["device_id"].(string), login["refresh_token"].(string))
+		require.Equal(t, http.StatusOK, status, response)
+
+		// A device session cannot mint another device.
+		deviceJWT := login["access_token"].(string)
+		deviceSID := login["session"].(map[string]any)["sid"].(string)
+		status, response = env.enroll(t, newClientDeviceKey(t), deviceJWT, deviceSID)
+		assert.Equal(t, http.StatusUnauthorized, status)
+		assert.Equal(t, "CLIENT_DEVICE_ENROLL_STALE", response["code"])
+
+		// An older session (an access token taken from a running session) cannot either.
+		old, oldJWT := createAccessTokenTestSession(t, env.userID, "older-browser-session")
+		staleAt := time.Now().Add(-service.ClientDeviceEnrollWindow - time.Minute).Unix()
+		require.NoError(t, model.DB.Model(&model.UserSession{}).Where("sid = ?", old.SessionID).UpdateColumn("created_at", staleAt).Error)
+		status, response = env.enroll(t, newClientDeviceKey(t), oldJWT, old.SessionID)
+		assert.Equal(t, http.StatusUnauthorized, status)
+		assert.Equal(t, "CLIENT_DEVICE_ENROLL_STALE", response["code"])
+		status, _ = env.do(t, http.MethodGet, "/api/user/client-devices", oldJWT, nil)
+		assert.Equal(t, http.StatusOK, status, "a refused exchange leaves the session signed in")
+	})
 }
 
 func TestClientDeviceBrowserAuthorization(t *testing.T) {
