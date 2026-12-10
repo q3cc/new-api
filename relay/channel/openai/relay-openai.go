@@ -175,7 +175,7 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 				sr.Stop(errors.New("invalid stream response"))
 			}
 		}
-	})
+	}, helper.WithFirstResponsePredicate(hasOpenAIStreamOutput))
 
 	info.StreamStatus.RequireTerminal()
 	if streamErr != nil {
