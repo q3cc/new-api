@@ -10,9 +10,14 @@ import (
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
 
 	"github.com/gin-gonic/gin"
 )
+
+// clientDeviceTokenName is the token name logged for model calls a native
+// client makes with its device login.
+const clientDeviceTokenName = "lyrabox"
 
 func Playground(c *gin.Context) {
 	var newAPIError *types.NewAPIError
@@ -43,9 +48,15 @@ func Playground(c *gin.Context) {
 	}
 	userCache.WriteContext(c)
 
+	// Native clients (Lyra Box) call models with their device login instead of
+	// an API key; their usage is logged under the app's name.
+	tokenName := fmt.Sprintf("playground-%s", usingGroup)
+	if session, err := model.GetUserSessionCached(c.GetString("session_id")); err == nil && session.LoginMethod == service.ClientDeviceLoginMethod {
+		tokenName = clientDeviceTokenName
+	}
 	tempToken := &model.Token{
 		UserId: userId,
-		Name:   fmt.Sprintf("playground-%s", usingGroup),
+		Name:   tokenName,
 		Group:  usingGroup,
 	}
 	_ = middleware.SetupContextForToken(c, tempToken)

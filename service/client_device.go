@@ -43,6 +43,10 @@ const (
 	// exchanges it for a device session (EnrollClientDevice).
 	ClientDeviceEnrollWindow = 5 * time.Minute
 
+	// ClientDeviceLoginMethod is the login method of every session a device
+	// signs in with.
+	ClientDeviceLoginMethod = "client_device"
+
 	clientDeviceUserCodeAlphabet = "BCDFGHJKLMNPQRSTVWXZ"
 	clientDeviceUserCodeLength   = 8
 )
@@ -304,7 +308,7 @@ func EnrollClientDevice(identity AuthIdentity, request ClientDeviceStartRequest,
 		session.ExpiresAt <= now.Unix() {
 		return nil, ErrLoginSessionRevoked
 	}
-	if session.LoginMethod == "client_device" || now.Unix()-session.CreatedAt > int64(ClientDeviceEnrollWindow/time.Second) {
+	if session.LoginMethod == ClientDeviceLoginMethod || now.Unix()-session.CreatedAt > int64(ClientDeviceEnrollWindow/time.Second) {
 		return nil, ErrClientDeviceEnrollStale
 	}
 	count, err := model.CountActiveClientDevices(identity.UserID, now.Unix())
@@ -345,7 +349,7 @@ func signInClientDevice(device *model.ClientDevice, ip string, now time.Time) (*
 	device.CreatedAt = now.Unix()
 	device.LastUsedAt = now.Unix()
 	device.LastIP = truncateAuthMetadata(ip, 64)
-	bundle, err := CreateLoginSession(device.UserId, "client_device", ip, clientDeviceUserAgent(device))
+	bundle, err := CreateLoginSession(device.UserId, ClientDeviceLoginMethod, ip, clientDeviceUserAgent(device))
 	if err != nil {
 		return nil, err
 	}
