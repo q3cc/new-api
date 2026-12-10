@@ -14,8 +14,10 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -209,4 +211,26 @@ func fetchedDocument(t *testing.T, body []byte) []byte {
 	}
 	require.NoError(t, common.Unmarshal(body, &response))
 	return response.Data.Document
+}
+
+// Model calls a native client makes with its device login are logged under
+// the app's name; a browser playground call keeps the playground-<group> name.
+func TestPlaygroundTokenNameFollowsLoginMethod(t *testing.T) {
+	setupAccessTokenAudit(t)
+	user := model.User{Username: "playground-device", AffCode: "playground-device", Role: common.RoleCommonUser, Status: common.UserStatusEnabled, AuthVersion: 1, Group: "default"}
+	require.NoError(t, model.DB.Create(&user).Error)
+	now := time.Now().Unix()
+	for _, tc := range []struct{ sid, method, want string }{
+		{"pg-browser", "password", "playground-vip"},
+		{"pg-device", service.ClientDeviceLoginMethod, "lyrabox"},
+	} {
+		require.NoError(t, model.CreateUserSession(&model.UserSession{SID: tc.sid, UserID: user.Id, Version: 1, UserAuthVersion: 1, Status: model.UserSessionStatusActive, RefreshHash: "refresh-" + tc.sid, LoginMethod: tc.method, LastActiveAt: now, ExpiresAt: now + 3600}))
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/pg/chat/completions", strings.NewReader(`{}`))
+		c.Set("id", user.Id)
+		c.Set("session_id", tc.sid)
+		common.SetContextKey(c, constant.ContextKeyUsingGroup, "vip")
+		Playground(c)
+		assert.Equal(t, tc.want, c.GetString("token_name"), tc.method)
+	}
 }
