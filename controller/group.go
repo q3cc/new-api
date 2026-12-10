@@ -23,11 +23,13 @@ func GetUserGroups(c *gin.Context) {
 	usableGroups := make(map[string]map[string]any)
 	userGroup := ""
 	// /api/user/groups is public, so anonymous requests have no user id and use the public groups
-	userId := c.GetInt("id")
-	if userId > 0 {
+	var userUsableGroups map[string]string
+	if userId := c.GetInt("id"); userId > 0 {
 		userGroup, _ = model.GetUserGroup(userId, false)
+		userUsableGroups = service.GetUserUsableGroups(userGroup, userId)
+	} else {
+		userUsableGroups = service.GetUserUsableGroups(userGroup)
 	}
-	userUsableGroups := service.GetUserUsableGroups(userGroup, userId)
 	groupOrder := service.OrderUserUsableGroupNames(userUsableGroups)
 	for _, groupName := range groupOrder {
 		if groupName == "auto" {
