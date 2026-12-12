@@ -116,6 +116,11 @@ const defaultBillingSettings: BillingSettings = {
   'affiliate_rebate_setting.risk_review_score': 50,
   'affiliate_rebate_setting.cancel_shared_ip': true,
   'affiliate_rebate_setting.restore_shared_ip_paid_amount': 3,
+  'topup_promotion_setting.enabled': false,
+  'topup_promotion_setting.name': '',
+  'topup_promotion_setting.start_time': 0,
+  'topup_promotion_setting.end_time': 0,
+  'topup_promotion_setting.tiers': '[]',
 }
 
 export function BillingSettings() {

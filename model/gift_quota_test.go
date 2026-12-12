@@ -2,6 +2,7 @@ package model
 
 import (
 	"os"
+	"strconv"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
@@ -185,4 +186,88 @@ func TestGiftQuotaSummaryDatabaseMatrix(t *testing.T) {
 			assert.Contains(t, summaries[inviter.Id].Items, GiftQuotaItem{Source: GiftSourceCheckin, Quota: 40})
 		})
 	}
+}
+
+// topUpPromotionForTest configures the Double 12 promotion: 5% of each tier
+// from 10 to 500, judged on the cumulative top-up from an hour ago to an
+// hour from now, at 500000 quota per unit.
+func topUpPromotionForTest(t *testing.T, enabled bool) int64 {
+	t.Helper()
+	truncateTables(t)
+	t.Cleanup(func() { DB.Exec("DELETE FROM gift_quota_records") })
+	setting := operation_setting.GetTopUpPromotionSetting()
+	oldSetting, oldQuotaPerUnit := *setting, common.QuotaPerUnit
+	t.Cleanup(func() { *setting, common.QuotaPerUnit = oldSetting, oldQuotaPerUnit })
+	common.QuotaPerUnit = 500000
+	now := common.GetTimestamp()
+	tiers := make([]operation_setting.TopUpPromotionTier, 0, 6)
+	for _, amount := range []float64{10, 50, 100, 200, 400, 500} {
+		tiers = append(tiers, operation_setting.TopUpPromotionTier{Amount: amount, BonusPercent: 5})
+	}
+	*setting = operation_setting.TopUpPromotionSetting{Enabled: enabled, Name: "Double 12", StartTime: now - 3600, EndTime: now + 3600, Tiers: tiers}
+	return now
+}
+
+func payEpayTopUpForPromotionTest(t *testing.T, userId int, tradeNo string, amount int64) {
+	t.Helper()
+	money := strconv.FormatInt(amount, 10) + ".00"
+	require.NoError(t, (&TopUp{UserId: userId, Amount: amount, Money: float64(amount), TradeNo: tradeNo, PaymentMethod: "alipay", PaymentProvider: PaymentProviderEpay, EpayVersionId: 1, EpayMoney: money, CreateTime: common.GetTimestamp(), Status: common.TopUpStatusPending}).Insert())
+	_, err := RechargeEpay(tradeNo, "alipay", "127.0.0.1", EpayVerification{VersionId: 1, Method: "alipay", Money: money})
+	require.NoError(t, err)
+}
+
+func topUpPromotionGiftForTest(t *testing.T, userId int) int64 {
+	t.Helper()
+	var total int64
+	require.NoError(t, DB.Model(&GiftQuotaRecord{}).Where("user_id = ? AND source = ?", userId, GiftSourceTopUp).Select("COALESCE(SUM(quota), 0)").Scan(&total).Error)
+	return total
+}
+
+// A top-up promotion judges tiers on the cumulative paid top-up in its period:
+// each reached tier is granted once, as the difference from the tier below,
+// so topping up 500 in all yields 525. Top-ups before the period and
+// subscription purchases do not count.
+func TestTopUpPromotionGrantsTiersOnCumulativeTopUp(t *testing.T) {
+	now := topUpPromotionForTest(t, true)
+	user := insertUserForPaymentGuardTest(t, 801, 0)
+	require.NoError(t, (&TopUp{UserId: user.Id, Amount: 400, Money: 400, TradeNo: "PROMO-BEFORE", PaymentProvider: PaymentProviderEpay, CreateTime: now - 7200, Status: common.TopUpStatusSuccess}).Insert())
+	require.NoError(t, (&TopUp{UserId: user.Id, Money: 100, TradeNo: "PROMO-SUB", PaymentProvider: PaymentProviderStripe, CreateTime: now, Status: common.TopUpStatusSuccess}).Insert())
+	require.NoError(t, (&SubscriptionOrder{UserId: user.Id, PlanId: 1, Money: 100, TradeNo: "PROMO-SUB", PaymentProvider: PaymentProviderStripe, Status: common.TopUpStatusSuccess, CreateTime: now}).Insert())
+
+	payEpayTopUpForPromotionTest(t, user.Id, "PROMO-A", 30)
+	assert.Equal(t, 30*500000+250000, getUserQuotaForPaymentGuardTest(t, user.Id), "30 reaches the 10 tier: 0.5")
+
+	payEpayTopUpForPromotionTest(t, user.Id, "PROMO-B", 80)
+	assert.Equal(t, 110*500000+2500000, getUserQuotaForPaymentGuardTest(t, user.Id), "110 reaches the 50 and 100 tiers: 5 in all")
+
+	payEpayTopUpForPromotionTest(t, user.Id, "PROMO-C", 390)
+	assert.Equal(t, 500*500000+12500000, getUserQuotaForPaymentGuardTest(t, user.Id), "500 reaches every tier: 25 in all, 525 with the top-ups")
+	assert.Equal(t, int64(12500000), topUpPromotionGiftForTest(t, user.Id))
+
+	payEpayTopUpForPromotionTest(t, user.Id, "PROMO-D", 100)
+	bonus, err := GrantTopUpPromotion(user.Id)
+	require.NoError(t, err)
+	assert.Zero(t, bonus.Quota)
+	assert.Equal(t, 600*500000+12500000, getUserQuotaForPaymentGuardTest(t, user.Id), "past the top tier nothing more is granted")
+	assert.Equal(t, int64(12500000), topUpPromotionGiftForTest(t, user.Id))
+}
+
+// Top-ups paid in the period before the promotion was switched on are
+// granted by the promotion task, once.
+func TestTopUpPromotionGrantsEarlierTopUpsOnce(t *testing.T) {
+	topUpPromotionForTest(t, false)
+	user := insertUserForPaymentGuardTest(t, 802, 0)
+	payEpayTopUpForPromotionTest(t, user.Id, "PROMO-EARLY", 100)
+	assert.Equal(t, 100*500000, getUserQuotaForPaymentGuardTest(t, user.Id))
+
+	operation_setting.GetTopUpPromotionSetting().Enabled = true
+	userIds, err := ListTopUpPromotionUserIds()
+	require.NoError(t, err)
+	assert.Equal(t, []int{user.Id}, userIds)
+	for range 2 {
+		_, err := GrantTopUpPromotion(user.Id)
+		require.NoError(t, err)
+	}
+	assert.Equal(t, 100*500000+2500000, getUserQuotaForPaymentGuardTest(t, user.Id))
+	assert.Equal(t, int64(2500000), topUpPromotionGiftForTest(t, user.Id))
 }

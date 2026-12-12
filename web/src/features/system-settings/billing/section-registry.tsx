@@ -23,6 +23,7 @@ import { AffiliateRebateSection } from '../general/affiliate-rebate-section'
 import { CheckinSettingsSection } from '../general/checkin-settings-section'
 import { PricingSection } from '../general/pricing-section'
 import { QuotaSettingsSection } from '../general/quota-settings-section'
+import { TopUpPromotionSection } from '../general/topup-promotion-section'
 import { PaymentSettingsSection } from '../integrations/payment-settings-section'
 import { RatioSettingsCard } from '../models/ratio-settings-card'
 import type { BillingSettings } from '../types'
@@ -115,6 +116,30 @@ const BILLING_SECTIONS = [
     ),
   },
   {
+    id: 'topup-promotion',
+    titleKey: 'Top-up Promotion',
+    build: (settings: BillingSettings) => (
+      <TopUpPromotionSection
+        defaultValues={{
+          'topup_promotion_setting.enabled':
+            settings['topup_promotion_setting.enabled'],
+          'topup_promotion_setting.name':
+            settings['topup_promotion_setting.name'],
+          'topup_promotion_setting.start_time':
+            settings['topup_promotion_setting.start_time'],
+          'topup_promotion_setting.end_time':
+            settings['topup_promotion_setting.end_time'],
+          'topup_promotion_setting.tiers':
+            settings['topup_promotion_setting.tiers'],
+        }}
+        complianceConfirmed={
+          (settings['payment_setting.compliance_confirmed'] ?? false) &&
+          settings['payment_setting.compliance_terms_version'] === 'v1'
+        }
+      />
+    ),
+  },
+  {
     id: 'currency',
     titleKey: 'Currency & Display',
     build: (settings: BillingSettings) => (
@@ -178,7 +203,8 @@ const BILLING_SECTIONS = [
           PayMethods: settings.PayMethods,
           AmountOptions: settings['payment_setting.amount_options'],
           AmountDiscount: settings['payment_setting.amount_discount'],
-          IOSPaymentEnabled: settings['payment_setting.ios_payment_enabled'] ?? false,
+          IOSPaymentEnabled:
+            settings['payment_setting.ios_payment_enabled'] ?? false,
           StripeApiSecret: settings.StripeApiSecret,
           StripeWebhookSecret: settings.StripeWebhookSecret,
           StripePriceId: settings.StripePriceId,

@@ -185,6 +185,9 @@ func main() {
 	// Referral rebate task (every 5 minutes, credits rebates past confirmation)
 	service.StartAffiliateRebateTask()
 
+	// Top-up promotion task (every 5 minutes, grants tiers reached by top-ups paid before the promotion was configured)
+	service.StartTopUpPromotionTask()
+
 	// Playground upload cleanup (hourly, removes chunks nobody resumed in 7 days)
 	service.StartPlaygroundUploadCleanupTask()
 

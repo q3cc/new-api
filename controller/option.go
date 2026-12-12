@@ -202,7 +202,7 @@ func UpdateOption(c *gin.Context) {
 		option.Value = fmt.Sprintf("%v", option.Value)
 	}
 	switch option.Key {
-	case "QuotaForInviter", "QuotaForInvitee", "affiliate_rebate_setting.enabled":
+	case "QuotaForInviter", "QuotaForInvitee", "affiliate_rebate_setting.enabled", "topup_promotion_setting.enabled":
 		if (isPositiveOptionValue(option.Value.(string)) || option.Value == "true") && !operation_setting.IsPaymentComplianceConfirmed() {
 			common.ApiErrorT(c, "Payment, redemption, subscription, and invitation reward features are disabled. The administrator must confirm compliance terms before enabling them.")
 			return
@@ -215,6 +215,14 @@ func UpdateOption(c *gin.Context) {
 		// The request plugin API validates each instance config.
 		if option.Key == request_plugin_setting.InstancesOption {
 			common.ApiErrorT(c, "Request plugin instances cannot be changed through the general settings API")
+			return
+		}
+	}
+	// A malformed list would be stored but never take effect.
+	if option.Key == "topup_promotion_setting.tiers" {
+		var tiers []operation_setting.TopUpPromotionTier
+		if err := common.UnmarshalJsonStr(option.Value.(string), &tiers); err != nil {
+			common.ApiErrorT(c, "Invalid parameters")
 			return
 		}
 	}

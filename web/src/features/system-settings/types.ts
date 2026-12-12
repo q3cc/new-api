@@ -378,6 +378,11 @@ export type BillingSettings = {
   'affiliate_rebate_setting.risk_review_score': number
   'affiliate_rebate_setting.cancel_shared_ip': boolean
   'affiliate_rebate_setting.restore_shared_ip_paid_amount': number
+  'topup_promotion_setting.enabled': boolean
+  'topup_promotion_setting.name': string
+  'topup_promotion_setting.start_time': number
+  'topup_promotion_setting.end_time': number
+  'topup_promotion_setting.tiers': string
 }
 
 export type OperationsSettings = {
