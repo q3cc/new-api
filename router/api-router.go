@@ -174,6 +174,7 @@ func SetApiRouter(router *gin.Engine) {
 				selfRoute.GET("/topup/info", controller.GetTopUpInfo)
 				selfRoute.GET("/topup/self", controller.GetUserTopUps)
 				selfRoute.GET("/topup/status", controller.GetTopUpStatus)
+				selfRoute.GET("/topup/promotion", controller.GetSelfTopUpPromotion)
 				selfRoute.POST("/topup/query", middleware.UserCriticalRateLimit("payment-query"), controller.QueryEpayOrder)
 				selfRoute.POST("/topup", middleware.CriticalRateLimit(), middleware.TurnstileCheck(system_setting.HumanVerificationSceneRedemption), controller.TopUp)
 				selfRoute.POST("/pay", middleware.CriticalRateLimit(), controller.RequestEpay)

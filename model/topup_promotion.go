@@ -176,3 +176,66 @@ func ListTopUpPromotionUserIds() ([]int, error) {
 		Distinct("user_id").Pluck("user_id", &userIds).Error
 	return userIds, err
 }
+
+// TopUpPromotionTierView is a promotion tier as users see it: amounts in
+// top-up amount units.
+type TopUpPromotionTierView struct {
+	Amount       float64 `json:"amount"`
+	BonusPercent float64 `json:"bonus_percent"`
+	Bonus        float64 `json:"bonus"` // the bonus held in all once the tier is reached
+}
+
+// TopUpPromotionProgress is where a user stands in the running top-up
+// promotion. Amounts are in top-up amount units, as users enter them.
+type TopUpPromotionProgress struct {
+	Active      bool                     `json:"active"`
+	Name        string                   `json:"name,omitempty"`
+	StartTime   int64                    `json:"start_time,omitempty"`
+	EndTime     int64                    `json:"end_time,omitempty"`
+	Tiers       []TopUpPromotionTierView `json:"tiers,omitempty"`
+	PaidAmount  float64                  `json:"paid_amount"`  // cumulative paid top-up in the period
+	BonusAmount float64                  `json:"bonus_amount"` // gift credit the promotion granted the user
+}
+
+// GetTopUpPromotionProgress reports the user's progress in the top-up
+// promotion running now; Active is false when none is.
+func GetTopUpPromotionProgress(userId int) (TopUpPromotionProgress, error) {
+	setting := *operation_setting.GetTopUpPromotionSetting()
+	now := common.GetTimestamp()
+	if !setting.Configured() || now < setting.StartTime || now > setting.EndTime || common.QuotaPerUnit <= 0 {
+		return TopUpPromotionProgress{}, nil
+	}
+	paid, err := topUpPromotionPaidQuota(DB, userId, setting)
+	if err != nil {
+		return TopUpPromotionProgress{}, err
+	}
+	var granted int64
+	if err := DB.Model(&GiftQuotaRecord{}).
+		Where("user_id = ? AND ref_key LIKE ?", userId, fmt.Sprintf("topup-promo:%d:%d:%%", setting.StartTime, userId)).
+		Select("COALESCE(SUM(quota), 0)").Scan(&granted).Error; err != nil {
+		return TopUpPromotionProgress{}, err
+	}
+	quotaPerUnit := decimal.NewFromFloat(common.QuotaPerUnit)
+	toAmount := func(quota int64) float64 {
+		return decimal.NewFromInt(quota).Div(quotaPerUnit).Round(2).InexactFloat64()
+	}
+	tiers := setting.ValidTiers()
+	views := make([]TopUpPromotionTierView, 0, len(tiers))
+	held := decimal.Zero
+	for _, tier := range tiers {
+		bonus := decimal.NewFromFloat(tier.Amount).Mul(decimal.NewFromFloat(tier.BonusPercent)).Div(decimal.NewFromInt(100))
+		if bonus.GreaterThan(held) {
+			held = bonus
+		}
+		views = append(views, TopUpPromotionTierView{Amount: tier.Amount, BonusPercent: tier.BonusPercent, Bonus: held.Round(2).InexactFloat64()})
+	}
+	return TopUpPromotionProgress{
+		Active:      true,
+		Name:        setting.Name,
+		StartTime:   setting.StartTime,
+		EndTime:     setting.EndTime,
+		Tiers:       views,
+		PaidAmount:  toAmount(paid),
+		BonusAmount: toAmount(granted),
+	}, nil
+}

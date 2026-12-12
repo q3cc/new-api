@@ -28,6 +28,7 @@ import { useStatus } from '@/hooks/use-status'
 import { useSystemConfig } from '@/hooks/use-system-config'
 import { getSelf } from '@/lib/api'
 
+import { walletQueryKeys } from './api'
 import { AffiliateRewardsCard } from './components/affiliate-rewards-card'
 import { BillingHistoryDialog } from './components/dialogs/billing-history-dialog'
 import { CreemConfirmDialog } from './components/dialogs/creem-confirm-dialog'
@@ -37,7 +38,6 @@ import { TransferDialog } from './components/dialogs/transfer-dialog'
 import { RechargeFormCard } from './components/recharge-form-card'
 import { SubscriptionPlansCard } from './components/subscription-plans-card'
 import { WalletStatsCard } from './components/wallet-stats-card'
-import { walletQueryKeys } from './api'
 import { DEFAULT_DISCOUNT_RATE, PAYMENT_TYPES } from './constants'
 import {
   useTopupInfo,
@@ -48,6 +48,7 @@ import {
   useWaffoPayment,
   useWaffoPancakePayment,
   useGiftQuota,
+  useTopUpPromotion,
 } from './hooks'
 import {
   getDefaultPaymentType,
@@ -76,6 +77,7 @@ export function Wallet(props: WalletProps) {
   const [userLoading, setUserLoading] = useState(true)
   const queryClient = useQueryClient()
   const giftQuota = useGiftQuota()
+  const topUpPromotion = useTopUpPromotion()
   const [topupAmount, setTopupAmount] = useState(0)
   const [selectedPreset, setSelectedPreset] = useState<number | null>(null)
   const [selectedPaymentMethod, setSelectedPaymentMethod] =
@@ -138,7 +140,13 @@ export function Wallet(props: WalletProps) {
         setUser(response.data as UserWalletData)
       }
       // Redeeming a code or moving invitation rewards in can add gift credit.
-      void queryClient.invalidateQueries({ queryKey: walletQueryKeys.giftQuota })
+      void queryClient.invalidateQueries({
+        queryKey: walletQueryKeys.giftQuota,
+      })
+      // A settled top-up moves the promotion progress on.
+      void queryClient.invalidateQueries({
+        queryKey: walletQueryKeys.topUpPromotion,
+      })
     } catch (error) {
       // eslint-disable-next-line no-console
       console.error('Failed to fetch user data:', error)
@@ -242,7 +250,10 @@ export function Wallet(props: WalletProps) {
     const turnstileToken = await requestRedemptionToken()
     if (turnstileToken === null) return
 
-    const success = await redeemCode(redemptionCode, turnstileToken || undefined)
+    const success = await redeemCode(
+      redemptionCode,
+      turnstileToken || undefined
+    )
     if (success) {
       setRedemptionCode('')
       setSubscriptionRefreshKey((key) => key + 1)
@@ -361,6 +372,7 @@ export function Wallet(props: WalletProps) {
                   enableWaffoPancakeTopup={
                     topupInfo?.enable_waffo_pancake_topup
                   }
+                  topUpPromotion={topUpPromotion.data}
                 />
               </div>
 

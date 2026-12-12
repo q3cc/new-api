@@ -8887,6 +8887,12 @@
     "Set when the promotion starts": "請設定活動開始時間",
     "Set when the promotion ends": "請設定活動結束時間",
     "Add at least one tier": "至少新增一個檔位",
-    "Top-up promotion {{name}}: cumulative top-up reached {{amount}}, bonus added: {{quota}}": "儲值贈送活動 {{name}}：累計儲值達到 {{amount}}，贈送額度：{{quota}}"
+    "Top-up promotion {{name}}: cumulative top-up reached {{amount}}, bonus added: {{quota}}": "儲值贈送活動 {{name}}：累計儲值達到 {{amount}}，贈送額度：{{quota}}",
+    "Ends {{time}}": "{{time}} 結束",
+    "Topped up {{paid}} in the promotion, bonus received {{bonus}}": "活動期間已儲值 {{paid}}，已獲贈 {{bonus}}",
+    "Top-up bonus progress": "儲值贈送進度",
+    "Bonus {{bonus}}": "送 {{bonus}}",
+    "Top up {{remaining}} more to reach {{amount}} for a total bonus of {{bonus}}": "再儲值 {{remaining}} 即達 {{amount}} 檔，累計獲贈 {{bonus}}",
+    "Top tier reached, all bonuses received": "已達最高檔，贈金已全部到帳"
   }
 }

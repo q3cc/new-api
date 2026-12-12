@@ -8887,6 +8887,12 @@
     "Set when the promotion starts": "Set when the promotion starts",
     "Set when the promotion ends": "Set when the promotion ends",
     "Add at least one tier": "Add at least one tier",
-    "Top-up promotion {{name}}: cumulative top-up reached {{amount}}, bonus added: {{quota}}": "Top-up promotion {{name}}: cumulative top-up reached {{amount}}, bonus added: {{quota}}"
+    "Top-up promotion {{name}}: cumulative top-up reached {{amount}}, bonus added: {{quota}}": "Top-up promotion {{name}}: cumulative top-up reached {{amount}}, bonus added: {{quota}}",
+    "Ends {{time}}": "Ends {{time}}",
+    "Topped up {{paid}} in the promotion, bonus received {{bonus}}": "Topped up {{paid}} in the promotion, bonus received {{bonus}}",
+    "Top-up bonus progress": "Top-up bonus progress",
+    "Bonus {{bonus}}": "Bonus {{bonus}}",
+    "Top up {{remaining}} more to reach {{amount}} for a total bonus of {{bonus}}": "Top up {{remaining}} more to reach {{amount}} for a total bonus of {{bonus}}",
+    "Top tier reached, all bonuses received": "Top tier reached, all bonuses received"
   }
 }

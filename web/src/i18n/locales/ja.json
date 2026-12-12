@@ -8887,6 +8887,12 @@
     "Set when the promotion starts": "キャンペーンの開始日時を設定してください",
     "Set when the promotion ends": "キャンペーンの終了日時を設定してください",
     "Add at least one tier": "ティアを 1 つ以上追加してください",
-    "Top-up promotion {{name}}: cumulative top-up reached {{amount}}, bonus added: {{quota}}": "チャージキャンペーン {{name}}：累計チャージが {{amount}} に到達、付与額：{{quota}}"
+    "Top-up promotion {{name}}: cumulative top-up reached {{amount}}, bonus added: {{quota}}": "チャージキャンペーン {{name}}：累計チャージが {{amount}} に到達、付与額：{{quota}}",
+    "Ends {{time}}": "{{time}} 終了",
+    "Topped up {{paid}} in the promotion, bonus received {{bonus}}": "キャンペーン期間のチャージ額 {{paid}}、獲得ボーナス {{bonus}}",
+    "Top-up bonus progress": "チャージボーナスの進捗",
+    "Bonus {{bonus}}": "ボーナス {{bonus}}",
+    "Top up {{remaining}} more to reach {{amount}} for a total bonus of {{bonus}}": "あと {{remaining}} チャージで {{amount}} に到達、ボーナス合計 {{bonus}}",
+    "Top tier reached, all bonuses received": "最高ランクに到達、すべてのボーナスを獲得済み"
   }
 }

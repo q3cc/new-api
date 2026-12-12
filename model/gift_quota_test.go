@@ -250,6 +250,15 @@ func TestTopUpPromotionGrantsTiersOnCumulativeTopUp(t *testing.T) {
 	assert.Zero(t, bonus.Quota)
 	assert.Equal(t, 600*500000+12500000, getUserQuotaForPaymentGuardTest(t, user.Id), "past the top tier nothing more is granted")
 	assert.Equal(t, int64(12500000), topUpPromotionGiftForTest(t, user.Id))
+
+	progress, err := GetTopUpPromotionProgress(user.Id)
+	require.NoError(t, err)
+	assert.True(t, progress.Active)
+	assert.Equal(t, 600.0, progress.PaidAmount)
+	assert.Equal(t, 25.0, progress.BonusAmount)
+	require.Len(t, progress.Tiers, 6)
+	assert.Equal(t, TopUpPromotionTierView{Amount: 10, BonusPercent: 5, Bonus: 0.5}, progress.Tiers[0])
+	assert.Equal(t, TopUpPromotionTierView{Amount: 500, BonusPercent: 5, Bonus: 25}, progress.Tiers[5])
 }
 
 // Top-ups paid in the period before the promotion was switched on are
@@ -259,6 +268,9 @@ func TestTopUpPromotionGrantsEarlierTopUpsOnce(t *testing.T) {
 	user := insertUserForPaymentGuardTest(t, 802, 0)
 	payEpayTopUpForPromotionTest(t, user.Id, "PROMO-EARLY", 100)
 	assert.Equal(t, 100*500000, getUserQuotaForPaymentGuardTest(t, user.Id))
+	progress, err := GetTopUpPromotionProgress(user.Id)
+	require.NoError(t, err)
+	assert.False(t, progress.Active, "a promotion that is switched off shows no progress")
 
 	operation_setting.GetTopUpPromotionSetting().Enabled = true
 	userIds, err := ListTopUpPromotionUserIds()

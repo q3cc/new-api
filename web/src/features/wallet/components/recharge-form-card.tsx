@@ -48,10 +48,12 @@ import type {
   PaymentMethod,
   PresetAmount,
   TopupInfo,
+  TopUpPromotionProgress,
   CreemProduct,
   WaffoPayMethod,
 } from '../types'
 import { CreemProductsSection } from './creem-products-section'
+import { TopUpPromotionProgressBar } from './topup-promotion-progress'
 
 interface RechargeFormCardProps {
   topupInfo: TopupInfo | null
@@ -81,6 +83,7 @@ interface RechargeFormCardProps {
   waffoMinTopup?: number
   onWaffoMethodSelect?: (method: WaffoPayMethod, index: number) => void
   enableWaffoPancakeTopup?: boolean
+  topUpPromotion?: TopUpPromotionProgress
 }
 
 export function RechargeFormCard({
@@ -111,6 +114,7 @@ export function RechargeFormCard({
   waffoMinTopup,
   onWaffoMethodSelect,
   enableWaffoPancakeTopup,
+  topUpPromotion,
 }: RechargeFormCardProps) {
   const { t } = useTranslation()
   const [localAmount, setLocalAmount] = useState(topupAmount.toString())
@@ -219,6 +223,10 @@ export function RechargeFormCard({
       {/* Online Topup Section */}
       {hasAnyTopup ? (
         <div className='space-y-4 sm:space-y-6'>
+          <TopUpPromotionProgressBar
+            promotion={topUpPromotion}
+            usdExchangeRate={usdExchangeRate}
+          />
           {hasConfigurableTopup && (
             <>
               {presetAmounts.length > 0 && (

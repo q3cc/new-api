@@ -33,6 +33,7 @@ import type {
   AffiliateTransferResponse,
   AffiliateRebatesResponse,
   GiftQuotaResponse,
+  TopUpPromotionResponse,
   BillingHistoryResponse,
   CompleteOrderRequest,
   CreemPaymentRequest,
@@ -230,6 +231,7 @@ export const walletQueryKeys = {
   affiliateRebates: (page: number, pageSize: number) =>
     ['wallet', 'affiliate-rebates', page, pageSize] as const,
   giftQuota: ['wallet', 'gift-quota'] as const,
+  topUpPromotion: ['wallet', 'topup-promotion'] as const,
 }
 
 /**
@@ -237,6 +239,14 @@ export const walletQueryKeys = {
  */
 export async function getGiftQuota(): Promise<GiftQuotaResponse> {
   const res = await api.get('/api/user/self/gift-quota')
+  return res.data
+}
+
+/**
+ * Get the caller's progress in the running top-up promotion
+ */
+export async function getTopUpPromotion(): Promise<TopUpPromotionResponse> {
+  const res = await api.get('/api/user/topup/promotion')
   return res.data
 }
 

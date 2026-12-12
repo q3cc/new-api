@@ -8887,6 +8887,12 @@
     "Set when the promotion starts": "Укажите начало акции",
     "Set when the promotion ends": "Укажите окончание акции",
     "Add at least one tier": "Добавьте хотя бы один уровень",
-    "Top-up promotion {{name}}: cumulative top-up reached {{amount}}, bonus added: {{quota}}": "Акция на пополнение {{name}}: сумма пополнений достигла {{amount}}, начислен бонус: {{quota}}"
+    "Top-up promotion {{name}}: cumulative top-up reached {{amount}}, bonus added: {{quota}}": "Акция на пополнение {{name}}: сумма пополнений достигла {{amount}}, начислен бонус: {{quota}}",
+    "Ends {{time}}": "Завершится {{time}}",
+    "Topped up {{paid}} in the promotion, bonus received {{bonus}}": "Пополнено за акцию: {{paid}}, получено бонусов: {{bonus}}",
+    "Top-up bonus progress": "Прогресс бонуса за пополнение",
+    "Bonus {{bonus}}": "Бонус {{bonus}}",
+    "Top up {{remaining}} more to reach {{amount}} for a total bonus of {{bonus}}": "Пополните ещё на {{remaining}}, чтобы достичь {{amount}} и получить бонус {{bonus}} в сумме",
+    "Top tier reached, all bonuses received": "Достигнут высший уровень, все бонусы получены"
   }
 }

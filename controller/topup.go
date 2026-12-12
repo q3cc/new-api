@@ -499,6 +499,17 @@ func RequestAmount(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"message": "success", "data": strconv.FormatFloat(payMoney, 'f', 2, 64)})
 }
 
+// GetSelfTopUpPromotion reports the caller's progress in the running top-up
+// promotion, for the wallet's progress bar.
+func GetSelfTopUpPromotion(c *gin.Context) {
+	progress, err := model.GetTopUpPromotionProgress(c.GetInt("id"))
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	common.ApiSuccess(c, progress)
+}
+
 // GetTopUpStatus reports one of the caller's own orders so an in-page payment
 // code can poll for settlement without exposing anyone else's order.
 func GetTopUpStatus(c *gin.Context) {

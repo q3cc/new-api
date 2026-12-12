@@ -8887,6 +8887,12 @@
     "Set when the promotion starts": "Hãy đặt thời gian bắt đầu khuyến mãi",
     "Set when the promotion ends": "Hãy đặt thời gian kết thúc khuyến mãi",
     "Add at least one tier": "Thêm ít nhất một bậc",
-    "Top-up promotion {{name}}: cumulative top-up reached {{amount}}, bonus added: {{quota}}": "Khuyến mãi nạp tiền {{name}}: tổng nạp đạt {{amount}}, tiền thưởng đã cộng: {{quota}}"
+    "Top-up promotion {{name}}: cumulative top-up reached {{amount}}, bonus added: {{quota}}": "Khuyến mãi nạp tiền {{name}}: tổng nạp đạt {{amount}}, tiền thưởng đã cộng: {{quota}}",
+    "Ends {{time}}": "Kết thúc {{time}}",
+    "Topped up {{paid}} in the promotion, bonus received {{bonus}}": "Đã nạp {{paid}} trong chương trình, đã nhận thưởng {{bonus}}",
+    "Top-up bonus progress": "Tiến độ thưởng nạp tiền",
+    "Bonus {{bonus}}": "Thưởng {{bonus}}",
+    "Top up {{remaining}} more to reach {{amount}} for a total bonus of {{bonus}}": "Nạp thêm {{remaining}} để đạt mốc {{amount}}, tổng thưởng {{bonus}}",
+    "Top tier reached, all bonuses received": "Đã đạt mốc cao nhất, đã nhận đủ mọi khoản thưởng"
   }
 }

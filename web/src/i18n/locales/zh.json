@@ -8887,6 +8887,12 @@
     "Set when the promotion starts": "请设置活动开始时间",
     "Set when the promotion ends": "请设置活动结束时间",
     "Add at least one tier": "至少添加一个档位",
-    "Top-up promotion {{name}}: cumulative top-up reached {{amount}}, bonus added: {{quota}}": "充值赠送活动 {{name}}：累计充值达到 {{amount}}，赠送额度: {{quota}}"
+    "Top-up promotion {{name}}: cumulative top-up reached {{amount}}, bonus added: {{quota}}": "充值赠送活动 {{name}}：累计充值达到 {{amount}}，赠送额度: {{quota}}",
+    "Ends {{time}}": "{{time}} 结束",
+    "Topped up {{paid}} in the promotion, bonus received {{bonus}}": "活动期间已充值 {{paid}}，已获赠 {{bonus}}",
+    "Top-up bonus progress": "充值赠送进度",
+    "Bonus {{bonus}}": "送 {{bonus}}",
+    "Top up {{remaining}} more to reach {{amount}} for a total bonus of {{bonus}}": "再充 {{remaining}} 即达 {{amount}} 档，累计获赠 {{bonus}}",
+    "Top tier reached, all bonuses received": "已达最高档，赠金已全部到账"
   }
 }

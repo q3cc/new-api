@@ -127,6 +127,28 @@ export interface GiftQuotaSummary {
   items: { source: GiftQuotaSource; quota: number }[]
 }
 export type GiftQuotaResponse = ApiResponse<GiftQuotaSummary>
+
+/** A top-up promotion tier, in top-up amount units */
+export interface TopUpPromotionTier {
+  amount: number
+  bonus_percent: number
+  /** The bonus held in all once this tier is reached */
+  bonus: number
+}
+
+/** The caller's standing in the running top-up promotion */
+export interface TopUpPromotionProgress {
+  active: boolean
+  name?: string
+  start_time?: number
+  end_time?: number
+  tiers?: TopUpPromotionTier[]
+  /** Paid top-ups in the period, in top-up amount units */
+  paid_amount: number
+  /** Gift credit the promotion has granted, in top-up amount units */
+  bonus_amount: number
+}
+export type TopUpPromotionResponse = ApiResponse<TopUpPromotionProgress>
 export type CreemPaymentResponse = ApiResponse<{ checkout_url: string }>
 export type WaffoPaymentResponse = ApiResponse<
   { payment_url?: string } | string
