@@ -217,9 +217,12 @@ export function TopUpPromotionSection(props: TopUpPromotionSectionProps) {
                             min={0}
                             step={1}
                             {...field}
-                            onChange={(e) =>
+                            onChange={(e) => {
                               field.onChange(numberValue(e.target.value))
-                            }
+                              // The duplicate check spans every tier, so a
+                              // change here can clear an error on the list.
+                              void form.trigger('tiers')
+                            }}
                           />
                         </FormControl>
                         <FormMessage />
@@ -253,7 +256,10 @@ export function TopUpPromotionSection(props: TopUpPromotionSectionProps) {
                     variant='ghost'
                     size='icon-sm'
                     className='mt-6'
-                    onClick={() => tiers.remove(index)}
+                    onClick={() => {
+                      tiers.remove(index)
+                      void form.trigger('tiers')
+                    }}
                     aria-label={t('Remove tier')}
                   >
                     <Trash2 />

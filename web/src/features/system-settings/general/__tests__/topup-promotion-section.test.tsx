@@ -104,6 +104,31 @@ test('the Double 12 tiers summarise topping up 500 as 25 extra', async () => {
   ).toHaveLength(6)
 })
 
+test('the duplicate tier error clears once the new tiers get different amounts', async () => {
+  await renderSettings({ enabled: false, startTime: 1797004800 })
+  const addTier = screen.getByRole('button', { name: 'Add tier' })
+
+  fireEvent.click(addTier)
+  fireEvent.click(addTier)
+  fireEvent.click(addTier)
+  const amounts = screen.getAllByRole('spinbutton', {
+    name: 'Cumulative top-up',
+  })
+  fireEvent.change(amounts[6], { target: { value: '600' } })
+  expect(
+    await screen.findByText('Each tier needs a different amount')
+  ).toBeInTheDocument()
+
+  fireEvent.change(amounts[7], { target: { value: '700' } })
+  fireEvent.change(amounts[8], { target: { value: '800' } })
+
+  await waitFor(() =>
+    expect(
+      screen.queryByText('Each tier needs a different amount')
+    ).not.toBeInTheDocument()
+  )
+})
+
 test('enabling a promotion without a start time shows an error and saves nothing', async () => {
   const toggle = await renderSettings({ enabled: false, startTime: 0 })
   const save = screen.getByRole('button', {
