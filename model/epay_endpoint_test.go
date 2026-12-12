@@ -182,7 +182,7 @@ func TestEpayDatabaseMatrix(t *testing.T) {
 			require.ErrorIs(t, err, ErrPaymentMethodMismatch)
 			_, err = RechargeEpay(order.TradeNo, "alipay", "", EpayVerification{VersionId: a.Id, Method: "alipay", Money: "0.01"})
 			require.Error(t, err)
-			_, err = RechargeEpay(order.TradeNo, "wxpay", "", EpayVerification{VersionId: a.Id, Method: "wxpay", Money: "10.00"})
+			_, err = RechargeEpay(order.TradeNo, "wxpay", "", EpayVerification{VersionId: a.Id, Method: "alipay", Money: "10.00"})
 			require.ErrorIs(t, err, ErrPaymentMethodMismatch)
 			require.ErrorIs(t, CompleteSubscriptionOrder(sub.TradeNo, "", PaymentProviderEpay, "alipay", EpayVerification{VersionId: b.Id, Method: "alipay", Money: "9.99"}), ErrPaymentMethodMismatch)
 			assert.Equal(t, 0, getUserQuotaForPaymentGuardTest(t, user.Id))

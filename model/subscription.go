@@ -677,10 +677,7 @@ func completeSubscriptionOrder(tradeNo string, providerPayload string, expectedP
 			return ErrPaymentMethodMismatch
 		}
 		if !manual && order.PaymentProvider == PaymentProviderEpay {
-			if actualPaymentMethod != order.PaymentMethod {
-				return ErrPaymentMethodMismatch
-			}
-			if err := validateEpaySettlement(order.EpayVersionId, order.PaymentMethod, order.Money, order.EpayMoney, verification); err != nil {
+			if err := validateEpaySettlement(order.EpayVersionId, actualPaymentMethod, order.Money, order.EpayMoney, verification); err != nil {
 				return err
 			}
 		}

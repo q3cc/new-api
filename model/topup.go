@@ -205,10 +205,7 @@ func RechargeEpay(tradeNo string, actualPaymentMethod string, callerIp string, v
 		if topUp.PaymentProvider != PaymentProviderEpay {
 			return ErrPaymentMethodMismatch
 		}
-		if actualPaymentMethod != topUp.PaymentMethod {
-			return ErrPaymentMethodMismatch
-		}
-		if err := validateEpaySettlement(topUp.EpayVersionId, topUp.PaymentMethod, topUp.Money, topUp.EpayMoney, verification); err != nil {
+		if err := validateEpaySettlement(topUp.EpayVersionId, actualPaymentMethod, topUp.Money, topUp.EpayMoney, verification); err != nil {
 			return err
 		}
 		if topUp.Status == common.TopUpStatusSuccess {
@@ -224,6 +221,11 @@ func RechargeEpay(tradeNo string, actualPaymentMethod string, callerIp string, v
 		)
 		if quotaErr != nil || quotaToAdd <= 0 {
 			return ErrInvalidTopUpQuota
+		}
+		// The gateway may settle with another method than the one ordered,
+		// e.g. an Alipay payment for a WeChat order; record what was paid.
+		if actualPaymentMethod != "" {
+			topUp.PaymentMethod = actualPaymentMethod
 		}
 		topUp.CompleteTime = common.GetTimestamp()
 		topUp.Status = common.TopUpStatusSuccess

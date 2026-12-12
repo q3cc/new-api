@@ -82,7 +82,6 @@ func TestEpayCallbacksRejectCrossEndpointAndTamperedPayments(t *testing.T) {
 		{name: "foreign signature at correct endpoint", endpoint: "a", pid: "101", money: "10.00", method: "alipay", signer: b},
 		{name: "merchant mismatch", endpoint: "a", pid: "102", money: "10.00", method: "alipay", signer: a},
 		{name: "amount mismatch", endpoint: "a", pid: "101", money: "0.01", method: "alipay", signer: a},
-		{name: "method mismatch", endpoint: "a", pid: "101", money: "10.00", method: "wxpay", signer: a},
 		{name: "new order at legacy path", pid: "101", money: "10.00", method: "alipay", signer: a},
 		{name: "duplicate signed parameter", endpoint: "a", pid: "101", money: "10.00", method: "alipay", signer: a, repeated: true},
 		{name: "subscription foreign endpoint", kind: "subscription", endpoint: "b", pid: "102", money: "9.99", method: "alipay", signer: b},
@@ -133,7 +132,9 @@ func TestEpayCallbacksRejectCrossEndpointAndTamperedPayments(t *testing.T) {
 	assert.Zero(t, subscriptions)
 
 	// Correct callbacks remain valid after current configuration is absent.
-	order := &model.TopUp{UserId: 900, Amount: 2, Money: 10, TradeNo: "callback-success", PaymentMethod: "alipay", PaymentProvider: model.PaymentProviderEpay, EpayVersionId: a.Id, EpayMoney: "10.00", Status: common.TopUpStatusPending}
+	// The gateway may settle a WeChat order with Alipay: the verified payment
+	// is credited and the order records the method actually paid.
+	order := &model.TopUp{UserId: 900, Amount: 2, Money: 10, TradeNo: "callback-success", PaymentMethod: "wxpay", PaymentProvider: model.PaymentProviderEpay, EpayVersionId: a.Id, EpayMoney: "10.00", Status: common.TopUpStatusPending}
 	require.NoError(t, order.Insert())
 	values := url.Values{}
 	for key, value := range epay.GenerateParams(map[string]string{"pid": "101", "out_trade_no": order.TradeNo, "money": "10.00", "type": "alipay", "trade_status": epay.StatusTradeSuccess}, a.SecretKey) {
@@ -151,8 +152,9 @@ func TestEpayCallbacksRejectCrossEndpointAndTamperedPayments(t *testing.T) {
 	assert.Equal(t, "fail", recorder.Body.String())
 	require.NoError(t, model.DB.First(&user, 900).Error)
 	assert.Equal(t, 1_000_000, user.Quota)
+	assert.Equal(t, "alipay", model.GetTopUpByTradeNo(order.TradeNo).PaymentMethod)
 	// Browser return and notify share the same verified, idempotent settlement.
-	subOrder := &model.SubscriptionOrder{UserId: 900, PlanId: 900, Money: 9.99, TradeNo: "subscription-callback-success", PaymentMethod: "alipay", PaymentProvider: model.PaymentProviderEpay, EpayVersionId: a.Id, EpayMoney: "9.99", Status: common.TopUpStatusPending}
+	subOrder := &model.SubscriptionOrder{UserId: 900, PlanId: 900, Money: 9.99, TradeNo: "subscription-callback-success", PaymentMethod: "wxpay", PaymentProvider: model.PaymentProviderEpay, EpayVersionId: a.Id, EpayMoney: "9.99", Status: common.TopUpStatusPending}
 	require.NoError(t, subOrder.Insert())
 	subValues := url.Values{}
 	for key, value := range epay.GenerateParams(map[string]string{"pid": "101", "out_trade_no": subOrder.TradeNo, "money": "9.99", "type": "alipay", "trade_status": epay.StatusTradeSuccess}, a.SecretKey) {
@@ -168,6 +170,7 @@ func TestEpayCallbacksRejectCrossEndpointAndTamperedPayments(t *testing.T) {
 	}
 	require.NoError(t, model.DB.Model(&model.UserSubscription{}).Where("user_id = ?", 900).Count(&subscriptions).Error)
 	assert.Equal(t, int64(1), subscriptions)
+	assert.Equal(t, "alipay", model.GetSubscriptionOrderByTradeNo(subOrder.TradeNo).PaymentMethod)
 	require.NoError(t, model.DB.First(&user, 900).Error)
 	assert.Equal(t, 1_000_000, user.Quota)
 	foreign := httptest.NewRecorder()

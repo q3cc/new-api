@@ -246,26 +246,6 @@ func TestRechargeEpayKeepsRedisAndDatabaseCreditInSync(t *testing.T) {
 	assert.Equal(t, 17, cached.Quota)
 }
 
-func TestRechargeEpayRejectsDifferentPaymentMethod(t *testing.T) {
-	truncateTables(t)
-
-	oldQuotaPerUnit := common.QuotaPerUnit
-	common.QuotaPerUnit = 500000
-	t.Cleanup(func() { common.QuotaPerUnit = oldQuotaPerUnit })
-
-	user := insertUserForPaymentGuardTest(t, 503, 0)
-	order := createEpayTestOrder(t, user.Id, "EPAYTESTMETHOD", PaymentProviderEpay, common.TopUpStatusPending)
-
-	alreadyDone, err := RechargeEpay(order.TradeNo, "wxpay", "127.0.0.1", EpayVerification{VersionId: 1, Method: "wxpay", Money: "10.00"})
-	require.ErrorIs(t, err, ErrPaymentMethodMismatch)
-	assert.False(t, alreadyDone)
-
-	reloaded := GetTopUpByTradeNo(order.TradeNo)
-	require.NotNil(t, reloaded)
-	assert.Equal(t, "alipay", reloaded.PaymentMethod)
-	assert.Equal(t, 0, getUserQuotaForPaymentGuardTest(t, user.Id))
-}
-
 func TestRechargeEpayRejectsForeignAndNonPendingOrders(t *testing.T) {
 	truncateTables(t)
 

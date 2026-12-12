@@ -391,8 +391,12 @@ type EpayVerification struct {
 	Money     string
 }
 
-func validateEpaySettlement(versionId int, method string, money float64, payMoney string, verification []EpayVerification) error {
-	if versionId <= 0 || len(verification) != 1 || verification[0].VersionId != versionId || verification[0].Method != method {
+// validateEpaySettlement checks a verified gateway answer against the order:
+// it must come from the order's endpoint version and pay its exact amount.
+// paidMethod is the method the gateway reports, which may differ from the
+// ordered one; it only has to match what the verified answer carried.
+func validateEpaySettlement(versionId int, paidMethod string, money float64, payMoney string, verification []EpayVerification) error {
+	if versionId <= 0 || len(verification) != 1 || verification[0].VersionId != versionId || verification[0].Method != paidMethod {
 		return ErrPaymentMethodMismatch
 	}
 	expected := payMoney
