@@ -122,7 +122,7 @@ func newClientDeviceTestEnv(t *testing.T, kind, dsn string) *clientDeviceTestEnv
 		&model.ObjectUpload{}, &model.ObjectDeletion{}, &model.PlaygroundConversation{}, &model.PlaygroundImport{},
 		&model.PlaygroundUploadChunk{}, &model.PlaygroundPreference{}}
 	require.NoError(t, db.AutoMigrate(tables...))
-	require.NoError(t, db.AutoMigrate(&model.ClientDeviceAuthorization{}, &model.ClientDevice{}, &model.ChatSyncSession{}, &model.ObjectUpload{}, &model.ObjectDeletion{}), "a second migration must be a no-op")
+	require.NoError(t, db.AutoMigrate(&model.ClientDeviceAuthorization{}, &model.ClientDevice{}, &model.ChatSyncSession{}, &model.ObjectUpload{}, &model.ObjectDeletion{}, &model.PlaygroundConversation{}), "a second migration must be a no-op")
 	require.NoError(t, authz.Init(db))
 
 	user := model.User{Username: "device-owner", Password: "placeholder", AffCode: "device-owner", Role: common.RoleCommonUser, Status: common.UserStatusEnabled, AuthVersion: 1, Group: "default"}
@@ -146,6 +146,14 @@ func newClientDeviceTestEnv(t *testing.T, kind, dsn string) *clientDeviceTestEnv
 	selfRoute.POST("/chat-sessions/intent", IntentChatSyncSessions)
 	selfRoute.PUT("/chat-sessions", UploadChatSyncSessions)
 	selfRoute.DELETE("/chat-sessions/:session_id", DeleteChatSyncSession)
+	conversations := router.Group("/api/playground/conversations", middleware.UserAuth())
+	conversations.POST("", CreatePlaygroundConversation)
+	conversations.GET("/:id", GetPlaygroundConversation)
+	conversations.PUT("/:id", SavePlaygroundConversation)
+	conversations.PATCH("/:id", PatchPlaygroundConversation)
+	conversations.DELETE("/:id", DeletePlaygroundConversation)
+	conversations.POST("/:id/segments/intent", IntentPlaygroundSegments)
+	conversations.POST("/:id/segments/sign", SignPlaygroundSegments)
 	return &clientDeviceTestEnv{router: router, userJWT: jwt, user: identity, userID: user.Id}
 }
 

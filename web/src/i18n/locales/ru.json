@@ -8897,6 +8897,7 @@
     "The value must be between {{min}} and {{max}}": "Значение должно быть от {{min}} до {{max}}",
     "Cloud storage is unavailable. Try again later.": "Облачное хранилище недоступно. Повторите попытку позже.",
     "Cloud storage is not enabled on this site.": "Облачное хранилище на этом сайте не включено.",
-    "Daily cloud transfer limit reached. Try again tomorrow.": "Достигнут дневной лимит облачной передачи. Повторите попытку завтра."
+    "Daily cloud transfer limit reached. Try again tomorrow.": "Достигнут дневной лимит облачной передачи. Повторите попытку завтра.",
+    "A part of this conversation did not reach cloud storage. Save again.": "Часть этого диалога не попала в облачное хранилище. Сохраните ещё раз."
   }
 }

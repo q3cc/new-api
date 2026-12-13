@@ -8897,6 +8897,7 @@
     "The value must be between {{min}} and {{max}}": "The value must be between {{min}} and {{max}}",
     "Cloud storage is unavailable. Try again later.": "Cloud storage is unavailable. Try again later.",
     "Cloud storage is not enabled on this site.": "Cloud storage is not enabled on this site.",
-    "Daily cloud transfer limit reached. Try again tomorrow.": "Daily cloud transfer limit reached. Try again tomorrow."
+    "Daily cloud transfer limit reached. Try again tomorrow.": "Daily cloud transfer limit reached. Try again tomorrow.",
+    "A part of this conversation did not reach cloud storage. Save again.": "A part of this conversation did not reach cloud storage. Save again."
   }
 }

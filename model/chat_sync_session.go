@@ -1,10 +1,15 @@
 package model
 
 import (
+	"bytes"
+	"compress/gzip"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"time"
 
+	"github.com/QuantumNous/new-api/pkg/objectstore"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 )
@@ -241,4 +246,64 @@ func DeleteChatSyncSession(userID int, sessionID string, now int64) (bool, error
 		return QueueObjectDeletionsWithTx(tx, now, existing.ObjectKey)
 	})
 	return deleted, err
+}
+
+// StoreChatSyncContent writes content to the bucket as the gzip object a
+// newer client would have uploaded. The object is recorded as an upload, so
+// the cleanup removes it if no session ends up referencing it.
+func StoreChatSyncContent(ctx context.Context, store *objectstore.Store, userID int, sessionID, content string) (*ChatSyncObject, error) {
+	var compressed bytes.Buffer
+	writer := gzip.NewWriter(&compressed)
+	if _, err := writer.Write([]byte(content)); err != nil {
+		return nil, err
+	}
+	if err := writer.Close(); err != nil {
+		return nil, err
+	}
+	data := compressed.Bytes()
+	sum := sha256.Sum256(data)
+	objectSha := hex.EncodeToString(sum[:])
+	key := objectstore.SyncSessionKey(userID, sessionID, objectSha)
+	now := time.Now()
+	upload := ObjectUpload{
+		UserId: userID, Purpose: ObjectUploadSyncSession, ObjectKey: key, Size: int64(len(data)), Sha256: objectSha,
+		ExpiresAt: now.Add(time.Hour).Unix(), CreatedAt: now.Unix(),
+	}
+	if err := RecordObjectUploads([]ObjectUpload{upload}); err != nil {
+		return nil, err
+	}
+	if err := store.Put(ctx, key, data, objectSha, "application/octet-stream", "gzip"); err != nil {
+		return nil, err
+	}
+	return &ChatSyncObject{Key: key, Size: int64(len(data))}, nil
+}
+
+// ChatSyncSessionsInDatabase lists up to limit sessions, after afterID,
+// whose content is still in the database.
+func ChatSyncSessionsInDatabase(afterID int, limit int) ([]int, error) {
+	var ids []int
+	err := chatSyncDB().Model(&ChatSyncSession{}).Where("id > ? AND storage = ?", afterID, StorageDatabase).
+		Order("id").Limit(limit).Pluck("id", &ids).Error
+	return ids, err
+}
+
+// MoveChatSyncSessionToObject stores the content of a session kept in the
+// database in the bucket instead. A concurrent upload wins.
+func MoveChatSyncSessionToObject(ctx context.Context, store *objectstore.Store, id int) (bool, error) {
+	var row ChatSyncSession
+	err := chatSyncDB().Where("id = ? AND storage = ?", id, StorageDatabase).First(&row).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	object, err := StoreChatSyncContent(ctx, store, row.UserId, row.SessionId, string(row.Content))
+	if err != nil {
+		return false, err
+	}
+	result := chatSyncDB().Model(&ChatSyncSession{}).
+		Where("id = ? AND storage = ? AND content_hash = ? AND updated_at = ?", row.Id, StorageDatabase, row.ContentHash, row.UpdatedAt).
+		Updates(map[string]any{"storage": StorageObject, "object_key": object.Key, "content": LongText(""), "size": object.Size})
+	return result.RowsAffected == 1, result.Error
 }

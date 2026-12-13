@@ -4,8 +4,6 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"io"
 	"net/http"
@@ -305,7 +303,7 @@ func UploadChatSyncSessions(c *gin.Context) {
 		case store != nil:
 			// An older client sends the content; the server stores it in the
 			// bucket on its behalf.
-			stored, err := storeChatSyncContent(c, store, identity.UserID, write)
+			stored, err := model.StoreChatSyncContent(c.Request.Context(), store, identity.UserID, write.SessionId, write.Content)
 			if err != nil {
 				common.ApiErrorStatus(c, http.StatusBadGateway, common.NewMessage("Cloud storage is unavailable. Try again later."))
 				return
@@ -412,27 +410,6 @@ func chargeObjectTransfer(c *gin.Context, userID int, direction objectstore.Dire
 		return false
 	}
 	return true
-}
-
-// storeChatSyncContent writes the content an older client uploaded to the
-// bucket as the gzip object a newer client would have.
-func storeChatSyncContent(c *gin.Context, store *objectstore.Store, userID int, write model.ChatSyncWrite) (*model.ChatSyncObject, error) {
-	var compressed bytes.Buffer
-	writer := gzip.NewWriter(&compressed)
-	if _, err := writer.Write([]byte(write.Content)); err != nil {
-		return nil, err
-	}
-	if err := writer.Close(); err != nil {
-		return nil, err
-	}
-	data := compressed.Bytes()
-	sum := sha256.Sum256(data)
-	objectSha := hex.EncodeToString(sum[:])
-	key := objectstore.SyncSessionKey(userID, write.SessionId, objectSha)
-	if err := store.Put(c.Request.Context(), key, data, objectSha, "application/octet-stream", "gzip"); err != nil {
-		return nil, err
-	}
-	return &model.ChatSyncObject{Key: key, Size: int64(len(data))}, nil
 }
 
 // readChatSyncObject reads a session's content from the bucket for a client

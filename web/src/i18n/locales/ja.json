@@ -8897,6 +8897,7 @@
     "The value must be between {{min}} and {{max}}": "値は {{min}} から {{max}} の間で指定してください",
     "Cloud storage is unavailable. Try again later.": "クラウドストレージは現在利用できません。しばらくしてから再試行してください。",
     "Cloud storage is not enabled on this site.": "このサイトではクラウドストレージが有効になっていません。",
-    "Daily cloud transfer limit reached. Try again tomorrow.": "本日のクラウド転送上限に達しました。明日もう一度お試しください。"
+    "Daily cloud transfer limit reached. Try again tomorrow.": "本日のクラウド転送上限に達しました。明日もう一度お試しください。",
+    "A part of this conversation did not reach cloud storage. Save again.": "この会話の一部がクラウドストレージに届きませんでした。もう一度保存してください。"
   }
 }

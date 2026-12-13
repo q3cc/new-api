@@ -34,6 +34,8 @@ func SetApiRouter(router *gin.Engine) {
 	conversations.PUT("/:id", controller.SavePlaygroundConversation)
 	conversations.PATCH("/:id", controller.PatchPlaygroundConversation)
 	conversations.DELETE("/:id", controller.DeletePlaygroundConversation)
+	conversations.POST("/:id/segments/intent", controller.IntentPlaygroundSegments)
+	conversations.POST("/:id/segments/sign", controller.SignPlaygroundSegments)
 	playground := apiRouter.Group("/playground", middleware.DisableCache(), middleware.UserAuth())
 	playground.GET("/settings", controller.GetPlaygroundSettings)
 	playground.PUT("/settings", controller.SavePlaygroundSettings)

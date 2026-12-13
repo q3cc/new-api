@@ -160,8 +160,9 @@ func TestChatSyncLimitsAndAccess(t *testing.T) {
 // fakeBucket is an in-memory S3 endpoint, path style, that enforces the
 // signed checksum and length of an upload the way the bucket does.
 type fakeBucket struct {
-	mu      sync.Mutex
-	objects map[string][]byte
+	mu       sync.Mutex
+	objects  map[string][]byte
+	modified map[string]time.Time
 }
 
 func (b *fakeBucket) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -187,7 +188,8 @@ func (b *fakeBucket) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		listing.WriteString(`<?xml version="1.0" encoding="UTF-8"?><ListVersionsResult><IsTruncated>false</IsTruncated>`)
 		for stored := range b.objects {
 			if strings.HasPrefix(stored, prefix) {
-				listing.WriteString("<Version><Key>" + stored + "</Key><VersionId>null</VersionId></Version>")
+				listing.WriteString("<Version><Key>" + stored + "</Key><VersionId>null</VersionId><IsLatest>true</IsLatest><LastModified>" +
+					b.modified[stored].UTC().Format(time.RFC3339) + "</LastModified></Version>")
 			}
 		}
 		listing.WriteString("</ListVersionsResult>")
@@ -200,6 +202,7 @@ func (b *fakeBucket) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		b.objects[key] = body
+		b.modified[key] = time.Now()
 	case r.Method == http.MethodHead || r.Method == http.MethodGet:
 		data, ok := b.objects[key]
 		if !ok {
@@ -207,11 +210,23 @@ func (b *fakeBucket) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+		w.Header().Set("Last-Modified", b.modified[key].UTC().Format(http.TimeFormat))
 		if r.Method == http.MethodGet {
 			_, _ = w.Write(data)
 		}
 	default:
 		w.WriteHeader(http.StatusMethodNotAllowed)
+	}
+}
+
+// age makes the objects under prefix look uploaded that long ago.
+func (b *fakeBucket) age(prefix string, by time.Duration) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for key := range b.modified {
+		if strings.HasPrefix(key, prefix) {
+			b.modified[key] = b.modified[key].Add(-by)
+		}
 	}
 }
 
@@ -224,13 +239,13 @@ func (b *fakeBucket) keys() []string {
 // useFakeBucket points chat sync at a fake bucket for one test.
 func useFakeBucket(t *testing.T) *fakeBucket {
 	t.Helper()
-	bucket := &fakeBucket{objects: map[string][]byte{}}
+	bucket := &fakeBucket{objects: map[string][]byte{}, modified: map[string]time.Time{}}
 	server := httptest.NewServer(bucket)
 	settings := operation_setting.GetObjectStorageSetting()
 	previous := *settings
 	*settings = operation_setting.ObjectStorageSetting{
 		Enabled: true, Endpoint: server.URL, Region: "us-east-1", Bucket: "chats", PathStyle: true,
-		AccessKeyId: "test-access", Secret: "test-secret", PresignTTLSeconds: 300, SyncEnabled: true,
+		AccessKeyId: "test-access", Secret: "test-secret", PresignTTLSeconds: 300, SyncEnabled: true, PlaygroundEnabled: true,
 		DailyDownloadMegabytesPerUser: 1, DailyUploadMegabytesPerUser: 100,
 	}
 	t.Cleanup(func() {

@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/pkg/objectstore"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 	"gorm.io/gorm/logger"
@@ -82,6 +83,10 @@ type PlaygroundConversation struct {
 	// 0 while it is stored in Content.
 	ArchivedAt      int64    `json:"archived_at" gorm:"not null;default:0;index:idx_playground_archive,priority:1"`
 	ArchivedContent LongBlob `json:"-"`
+	// Storage is "s3" once the messages live in the bucket as Segments; Content
+	// then holds the rest of the document. A conversation never moves back.
+	Storage  string   `json:"storage" gorm:"type:varchar(16);not null;default:'db'"`
+	Segments LongText `json:"-"`
 }
 
 type PlaygroundImport struct {
@@ -105,6 +110,9 @@ type PlaygroundDocument struct {
 type PlaygroundConversationDetail struct {
 	PlaygroundConversation
 	Document json.RawMessage `json:"document"`
+	// Segments, when present, hold the messages of a document whose own
+	// messages are empty; the client downloads them from the bucket.
+	Segments []PlaygroundSegment `json:"segments,omitempty"`
 }
 
 type PlaygroundWrite struct {
@@ -112,6 +120,9 @@ type PlaygroundWrite struct {
 	Revision    int64           `json:"revision"`
 	Title       string          `json:"title"`
 	Document    json.RawMessage `json:"document"`
+	// Segments, when present, replace the messages of Document, which must be
+	// empty: the client has uploaded them to the bucket itself.
+	Segments []PlaygroundSegment `json:"segments,omitempty"`
 }
 
 // SQL trace output must never include a user's conversation document.
@@ -130,6 +141,15 @@ func (write *PlaygroundWrite) Validate() error {
 	var doc PlaygroundDocument
 	if common.Unmarshal(write.Document, &doc) != nil || doc.Messages == nil || doc.Config == nil || doc.ParameterEnabled == nil {
 		return ErrPlaygroundInvalid
+	}
+	segmented := write.Segments != nil
+	if segmented {
+		if len(doc.Messages) != 0 {
+			return ErrPlaygroundInvalid
+		}
+		if err := validatePlaygroundSegments(write.Segments); err != nil {
+			return err
+		}
 	}
 	for key, value := range doc.Config {
 		switch key {
@@ -219,7 +239,7 @@ func (write *PlaygroundWrite) Validate() error {
 	if c := doc.Compression; c != nil {
 		// Any chat model may have produced the summary: without a configured
 		// compression model the conversation's own model compresses.
-		if strings.TrimSpace(c.Summary) == "" || !keys[c.Boundary] || len(c.SourceHash) != 64 || !validPlaygroundModelName(c.Model) || c.CreatedAt <= 0 {
+		if strings.TrimSpace(c.Summary) == "" || (!segmented && !keys[c.Boundary]) || len(c.SourceHash) != 64 || !validPlaygroundModelName(c.Model) || c.CreatedAt <= 0 {
 			return ErrPlaygroundSettingsInvalid
 		}
 	}
@@ -227,16 +247,35 @@ func (write *PlaygroundWrite) Validate() error {
 }
 
 func playgroundWriteHash(write PlaygroundWrite) string {
-	value := sha256.Sum256(append(append([]byte(write.Title), 0), write.Document...))
+	data := append(append([]byte(write.Title), 0), write.Document...)
+	if write.Segments != nil {
+		list, _ := common.Marshal(write.Segments)
+		data = append(append(data, 0), list...)
+	}
+	value := sha256.Sum256(data)
 	return hex.EncodeToString(value[:])
 }
 
 // GetPlaygroundConversation opens a conversation: it records the opening and
-// stores an archived document uncompressed again.
-func GetPlaygroundConversation(userId int, id int64) (*PlaygroundConversationDetail, error) {
+// stores an archived document uncompressed again. With segments a
+// conversation kept in the bucket comes as its segment list, for the client
+// to download, instead of as a whole document.
+func GetPlaygroundConversation(userId int, id int64, segments bool) (*PlaygroundConversationDetail, error) {
 	var row PlaygroundConversation
 	if err := playgroundDB().Where("user_id = ? AND id = ?", userId, id).First(&row).Error; err != nil {
 		return nil, err
+	}
+	if segments && row.Storage == StorageObject {
+		list, err := row.segments()
+		if err != nil {
+			return nil, err
+		}
+		document, err := row.manifestDocument()
+		if err != nil {
+			return nil, err
+		}
+		touchPlaygroundConversation(&row, time.Now().UnixMilli())
+		return &PlaygroundConversationDetail{PlaygroundConversation: row, Document: document, Segments: list}, nil
 	}
 	document, err := row.document()
 	if err != nil {
@@ -286,6 +325,9 @@ func requirePlaygroundConversationRoom(tx *gorm.DB, userId int) error {
 }
 
 func CreatePlaygroundConversation(userId int, write PlaygroundWrite) (*PlaygroundConversationDetail, error) {
+	if write.Segments != nil {
+		return nil, ErrPlaygroundInvalid
+	}
 	if err := write.Validate(); err != nil {
 		return nil, err
 	}
@@ -318,6 +360,9 @@ func CreatePlaygroundConversation(userId int, write PlaygroundWrite) (*Playgroun
 	if row.CreationHash != hash || row.Revision != 1 {
 		return nil, ErrPlaygroundConflict
 	}
+	if row.Storage == StorageDatabase {
+		moveNewPlaygroundConversation(&row)
+	}
 	// A replay may find the conversation archived since it was created.
 	document, err := row.document()
 	if err != nil {
@@ -326,11 +371,29 @@ func CreatePlaygroundConversation(userId int, write PlaygroundWrite) (*Playgroun
 	return &PlaygroundConversationDetail{PlaygroundConversation: row, Document: document}, nil
 }
 
+// moveNewPlaygroundConversation stores a conversation just created in the
+// bucket when playground storage is on. If the bucket fails, the
+// conversation stays in the database for the migration to move later.
+func moveNewPlaygroundConversation(row *PlaygroundConversation) {
+	store := objectstore.PlaygroundStore()
+	if store == nil {
+		return
+	}
+	moved, err := MovePlaygroundConversationToObjects(store, row.Id)
+	if err != nil {
+		common.SysLog(common.LogText("playground conversation %d stays in the database: %v", row.Id, err))
+		return
+	}
+	if moved {
+		_ = playgroundDB().Where("id = ?", row.Id).First(row).Error
+	}
+}
+
 // playgroundSavedRow answers a write without reading the document back: the
 // caller already holds the document it sent, so only the metadata is read.
 func playgroundSavedRow(userId int, id int64, document json.RawMessage) (*PlaygroundConversationDetail, error) {
 	var row PlaygroundConversation
-	if err := playgroundDB().Select("id", "user_id", "title", "revision", "last_operation", "last_hash", "create_time", "update_time", "content_bytes", "archived_at").
+	if err := playgroundDB().Select("id", "user_id", "title", "revision", "last_operation", "last_hash", "create_time", "update_time", "content_bytes", "archived_at", "storage").
 		Where("user_id = ? AND id = ?", userId, id).First(&row).Error; err != nil {
 		return nil, err
 	}
@@ -342,8 +405,24 @@ func SavePlaygroundConversation(userId int, id int64, write PlaygroundWrite) (*P
 		return nil, err
 	}
 	hash := playgroundWriteHash(write)
+	var current PlaygroundConversation
+	if err := playgroundDB().Select("id", "user_id", "revision", "last_operation", "storage", "segments").Where("user_id = ? AND id = ?", userId, id).First(&current).Error; err != nil {
+		return nil, err
+	}
+	if current.Revision != write.Revision || current.LastOperation == write.OperationId {
+		return playgroundUnchangedSave(userId, id, write, hash)
+	}
+	var columns map[string]any
+	var err error
+	if write.Segments != nil {
+		columns, err = playgroundCommittedColumns(&current, write.Document, write.Segments)
+	} else {
+		columns, err = playgroundStoredColumns(&current, write.Document)
+	}
+	if err != nil {
+		return nil, err
+	}
 	now := time.Now().UnixMilli()
-	columns := playgroundPlainColumns(write.Document)
 	columns["title"], columns["revision"], columns["last_operation"], columns["last_hash"], columns["update_time"] = write.Title, write.Revision+1, write.OperationId, hash, now
 	result := playgroundDB().Model(&PlaygroundConversation{}).Where("user_id = ? AND id = ? AND revision = ? AND last_operation <> ?", userId, id, write.Revision, write.OperationId).Updates(columns)
 	if result.Error != nil {
@@ -356,11 +435,17 @@ func SavePlaygroundConversation(userId int, id int64, write PlaygroundWrite) (*P
 		if err := playgroundDB().Select("id", "user_id", "create_time").Where("user_id = ? AND id = ?", userId, id).First(&row).Error; err != nil {
 			return nil, err
 		}
-		row.Title, row.Revision, row.LastOperation, row.LastHash, row.UpdateTime, row.ContentBytes = write.Title, write.Revision+1, write.OperationId, hash, now, int64(len(write.Document))
+		row.Title, row.Revision, row.LastOperation, row.LastHash, row.UpdateTime = write.Title, write.Revision+1, write.OperationId, hash, now
+		row.ContentBytes, row.Storage = playgroundColumnBytes(columns), columns["storage"].(string)
 		return &PlaygroundConversationDetail{PlaygroundConversation: row, Document: write.Document}, nil
 	}
-	// Nothing changed: the same operation was applied before, the revision is
-	// stale, or the conversation is gone.
+	return playgroundUnchangedSave(userId, id, write, hash)
+}
+
+// playgroundUnchangedSave answers a save that changed nothing: the same
+// operation was applied before, the revision is stale, or the conversation
+// is gone.
+func playgroundUnchangedSave(userId int, id int64, write PlaygroundWrite, hash string) (*PlaygroundConversationDetail, error) {
 	row, err := playgroundSavedRow(userId, id, write.Document)
 	if err != nil {
 		return nil, err
@@ -456,7 +541,10 @@ func PatchPlaygroundConversation(userId int, id int64, patch PlaygroundPatch) (*
 		}
 		hash := playgroundWriteHash(write)
 		now := time.Now().UnixMilli()
-		columns := playgroundPlainColumns(merged)
+		columns, err := playgroundStoredColumns(&current, merged)
+		if err != nil {
+			return err
+		}
 		columns["title"], columns["revision"], columns["last_operation"], columns["last_hash"], columns["update_time"] = write.Title, current.Revision+1, write.OperationId, hash, now
 		result := tx.Model(&PlaygroundConversation{}).Where("id = ? AND revision = ?", current.Id, current.Revision).Updates(columns)
 		if result.Error != nil {
@@ -466,7 +554,7 @@ func PatchPlaygroundConversation(userId int, id int64, patch PlaygroundPatch) (*
 			return ErrPlaygroundConflict
 		}
 		current.Title, current.Content, current.Revision, current.LastOperation, current.LastHash, current.UpdateTime = write.Title, LongText(merged), current.Revision+1, write.OperationId, hash, now
-		current.ContentBytes, current.ArchivedAt, current.ArchivedContent = int64(len(merged)), 0, nil
+		current.ContentBytes, current.ArchivedAt, current.ArchivedContent, current.Storage = int64(len(merged)), 0, nil, columns["storage"].(string)
 		saved = &PlaygroundConversationDetail{PlaygroundConversation: current, Document: merged}
 		return nil
 	})
@@ -476,17 +564,24 @@ func PatchPlaygroundConversation(userId int, id int64, patch PlaygroundPatch) (*
 	return saved, nil
 }
 
+// DeletePlaygroundConversation keeps only the identifiers of a conversation
+// and queues the removal of its segments from the bucket.
 func DeletePlaygroundConversation(userId int, id int64) error {
 	columns := playgroundPlainColumns([]byte("{}"))
 	columns["title"], columns["last_hash"], columns["deleted_at"], columns["revision"] = "", "", time.Now(), gorm.Expr("revision + 1")
-	result := playgroundDB().Model(&PlaygroundConversation{}).Where("user_id = ? AND id = ?", userId, id).Updates(columns)
-	if result.Error != nil {
-		return result.Error
-	}
-	if result.RowsAffected == 0 {
-		return gorm.ErrRecordNotFound
-	}
-	return nil
+	return playgroundDB().Transaction(func(tx *gorm.DB) error {
+		var row PlaygroundConversation
+		if err := lockForUpdate(tx).Select("id", "storage").Where("user_id = ? AND id = ?", userId, id).First(&row).Error; err != nil {
+			return err
+		}
+		if err := tx.Model(&PlaygroundConversation{}).Where("id = ?", row.Id).Updates(columns).Error; err != nil {
+			return err
+		}
+		if row.Storage != StorageObject {
+			return nil
+		}
+		return QueueObjectDeletionsWithTx(tx, time.Now().Unix(), PlaygroundConversationPrefix(userId, id))
+	})
 }
 
 // Raw legacy strings are hashed before normalization. The import receipt stays
@@ -578,5 +673,8 @@ func ImportPlaygroundConversation(userId int, source PlaygroundLegacySource) (*P
 		result = PlaygroundImportResult{ConversationId: row.Id, Deleted: row.DeletedAt.Valid}
 		return nil
 	})
+	if err == nil && !result.Deleted {
+		moveNewPlaygroundConversation(&PlaygroundConversation{Id: result.ConversationId})
+	}
 	return &result, err
 }

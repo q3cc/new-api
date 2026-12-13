@@ -8897,6 +8897,7 @@
     "The value must be between {{min}} and {{max}}": "La valeur doit être comprise entre {{min}} et {{max}}",
     "Cloud storage is unavailable. Try again later.": "Le stockage cloud est indisponible. Réessayez plus tard.",
     "Cloud storage is not enabled on this site.": "Le stockage cloud n'est pas activé sur ce site.",
-    "Daily cloud transfer limit reached. Try again tomorrow.": "Limite quotidienne de transfert cloud atteinte. Réessayez demain."
+    "Daily cloud transfer limit reached. Try again tomorrow.": "Limite quotidienne de transfert cloud atteinte. Réessayez demain.",
+    "A part of this conversation did not reach cloud storage. Save again.": "Une partie de cette conversation n'a pas atteint le stockage cloud. Enregistrez à nouveau."
   }
 }

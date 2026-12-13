@@ -8897,6 +8897,7 @@
     "The value must be between {{min}} and {{max}}": "取值必須在 {{min}} 到 {{max}} 之間",
     "Cloud storage is unavailable. Try again later.": "雲端儲存暫時無法使用，請稍後再試。",
     "Cloud storage is not enabled on this site.": "本站未啟用雲端儲存。",
-    "Daily cloud transfer limit reached. Try again tomorrow.": "今日雲端傳輸額度已用完，請明天再試。"
+    "Daily cloud transfer limit reached. Try again tomorrow.": "今日雲端傳輸額度已用完，請明天再試。",
+    "A part of this conversation did not reach cloud storage. Save again.": "對話的部分內容未能上傳到雲端儲存，請重新儲存。"
   }
 }

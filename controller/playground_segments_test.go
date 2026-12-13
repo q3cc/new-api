@@ -1,0 +1,211 @@
+package controller
+
+import (
+	"bytes"
+	"compress/gzip"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/objectstore"
+	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func playgroundTestMessage(key, content string) map[string]any {
+	return map[string]any{"key": key, "from": "user", "status": "complete", "versions": []any{map[string]any{"id": key + "-v", "content": content}}}
+}
+
+func playgroundTestDocument(messages ...map[string]any) map[string]any {
+	list := []any{}
+	for _, message := range messages {
+		list = append(list, message)
+	}
+	return map[string]any{"messages": list, "config": map[string]any{"model": "gpt-test"}, "parameterEnabled": map[string]any{}, "draft": ""}
+}
+
+// playgroundTestSegment packs messages the way the web client does.
+func playgroundTestSegment(t *testing.T, messages ...map[string]any) (map[string]any, []byte) {
+	t.Helper()
+	parts := make([]string, 0, len(messages))
+	for _, message := range messages {
+		raw, err := common.Marshal(message)
+		require.NoError(t, err)
+		parts = append(parts, string(raw))
+	}
+	raw := "[" + strings.Join(parts, ",") + "]"
+	packed, objectSha := gzipText(t, raw)
+	hash := sha256.Sum256([]byte(raw))
+	return map[string]any{"hash": hex.EncodeToString(hash[:]), "sha256": objectSha, "size": len(packed), "bytes": len(raw)}, packed
+}
+
+func playgroundTestMessages(t *testing.T, detail map[string]any) []string {
+	t.Helper()
+	keys := []string{}
+	for _, message := range detail["document"].(map[string]any)["messages"].([]any) {
+		keys = append(keys, message.(map[string]any)["key"].(string))
+	}
+	return keys
+}
+
+func TestPlaygroundObjectStorage(t *testing.T) {
+	runClientDeviceDialects(t, func(t *testing.T, env *clientDeviceTestEnv) {
+		bucket := useFakeBucket(t)
+		ctx := t.Context()
+		path := "/api/playground/conversations"
+		get := func(id int64, query string) map[string]any {
+			status, response := env.do(t, http.MethodGet, fmt.Sprintf("%s/%d%s", path, id, query), env.userJWT, nil)
+			require.Equal(t, http.StatusOK, status, response)
+			return response["data"].(map[string]any)
+		}
+		intent := func(id int64, segments ...map[string]any) map[string]map[string]any {
+			status, response := env.do(t, http.MethodPost, fmt.Sprintf("%s/%d/segments/intent", path, id), env.userJWT, map[string]any{"segments": segments})
+			require.Equal(t, http.StatusOK, status, response)
+			byHash := map[string]map[string]any{}
+			for _, item := range response["data"].(map[string]any)["segments"].([]any) {
+				byHash[item.(map[string]any)["hash"].(string)] = item.(map[string]any)
+			}
+			return byHash
+		}
+		commit := func(id int64, revision float64, operation string, segments ...map[string]any) (int, map[string]any) {
+			list := []any{}
+			for _, segment := range segments {
+				list = append(list, segment)
+			}
+			return env.do(t, http.MethodPut, fmt.Sprintf("%s/%d?return=meta", path, id), env.userJWT, map[string]any{
+				"operation_id": operation, "revision": revision, "title": "Notes", "document": playgroundTestDocument(), "segments": list,
+			})
+		}
+
+		// A new conversation moves to the bucket; an older client still
+		// reads it whole, and a newer one gets the segment list.
+		first, second := playgroundTestMessage("m1", "hello"), playgroundTestMessage("m2", "world")
+		status, response := env.do(t, http.MethodPost, path, env.userJWT, map[string]any{
+			"operation_id": "create-operation-0001", "title": "Notes", "document": playgroundTestDocument(first, second),
+		})
+		require.Equal(t, http.StatusOK, status, response)
+		created := response["data"].(map[string]any)
+		id := int64(created["id"].(float64))
+		assert.Equal(t, "s3", created["storage"])
+		prefix := model.PlaygroundConversationPrefix(env.userID, id)
+		require.Len(t, bucket.keys(), 1)
+		assert.True(t, strings.HasPrefix(bucket.keys()[0], prefix+"seg/"))
+		assert.Equal(t, []string{"m1", "m2"}, playgroundTestMessages(t, get(id, "")))
+		manifest := get(id, "?segments=1")
+		assert.Empty(t, manifest["document"].(map[string]any)["messages"])
+		assert.Equal(t, "gpt-test", manifest["document"].(map[string]any)["config"].(map[string]any)["model"])
+		listed := manifest["segments"].([]any)
+		require.Len(t, listed, 1)
+		firstSegment := listed[0].(map[string]any)
+
+		// A listed segment downloads through a signed link.
+		status, response = env.do(t, http.MethodPost, fmt.Sprintf("%s/%d/segments/sign", path, id), env.userJWT, map[string]any{"hashes": []string{firstSegment["hash"].(string)}})
+		require.Equal(t, http.StatusOK, status, response)
+		code, packed := sendSigned(t, response["data"].(map[string]any)["downloads"].(map[string]any)[firstSegment["hash"].(string)].(map[string]any), nil)
+		require.Equal(t, http.StatusOK, code)
+		reader, err := gzip.NewReader(bytes.NewReader(packed))
+		require.NoError(t, err)
+		raw, err := io.ReadAll(reader)
+		require.NoError(t, err)
+		sum := sha256.Sum256(raw)
+		assert.Equal(t, firstSegment["hash"], hex.EncodeToString(sum[:]))
+		status, _ = env.do(t, http.MethodPost, fmt.Sprintf("%s/%d/segments/sign", path, id), env.userJWT, map[string]any{"hashes": []string{strings.Repeat("a", 64)}})
+		assert.Equal(t, http.StatusConflict, status, "only listed segments are signed")
+
+		// A client uploads the new tail itself and commits the list; the
+		// listed segment is answered as it is stored.
+		third := playgroundTestMessage("m3", "again")
+		tail, tailBytes := playgroundTestSegment(t, third)
+		intents := intent(id, firstSegment, tail)
+		assert.Equal(t, "exists", intents[firstSegment["hash"].(string)]["status"])
+		upload := intents[tail["hash"].(string)]
+		require.Equal(t, "upload", upload["status"])
+		code, _ = sendSigned(t, upload["upload"].(map[string]any), append([]byte{}, tailBytes[:len(tailBytes)-1]...))
+		assert.NotEqual(t, http.StatusOK, code, "the bucket refuses bytes other than the signed ones")
+		missing, _ := playgroundTestSegment(t, playgroundTestMessage("m9", "never uploaded"))
+		status, response = commit(id, 1, "commit-operation-0001", firstSegment, missing)
+		assert.Equal(t, http.StatusConflict, status)
+		assert.Equal(t, "SEGMENT_MISSING", response["code"])
+		code, _ = sendSigned(t, upload["upload"].(map[string]any), tailBytes)
+		require.Equal(t, http.StatusOK, code)
+		status, response = commit(id, 1, "commit-operation-0002", firstSegment, tail)
+		require.Equal(t, http.StatusOK, status, response)
+		assert.Equal(t, float64(2), response["data"].(map[string]any)["revision"])
+		status, _ = commit(id, 1, "commit-operation-0002", firstSegment, tail)
+		assert.Equal(t, http.StatusOK, status, "a replayed commit succeeds")
+		assert.Equal(t, []string{"m1", "m2", "m3"}, playgroundTestMessages(t, get(id, "")))
+
+		// A segment uploaded too long ago is no longer taken: the cleanup
+		// may already be removing it.
+		late, lateBytes := playgroundTestSegment(t, playgroundTestMessage("m4", "late"))
+		code, _ = sendSigned(t, intent(id, late)[late["hash"].(string)]["upload"].(map[string]any), lateBytes)
+		require.Equal(t, http.StatusOK, code)
+		bucket.age(objectstore.PlaygroundSegmentKey(env.userID, fmt.Sprint(id), late["hash"].(string)), 2*time.Hour)
+		status, response = commit(id, 2, "commit-operation-0003", firstSegment, tail, late)
+		assert.Equal(t, http.StatusConflict, status)
+		assert.Equal(t, "SEGMENT_MISSING", response["code"])
+
+		// An older client's patch over a conversation in the bucket is read,
+		// merged and stored there by the server.
+		status, response = env.do(t, http.MethodPatch, fmt.Sprintf("%s/%d?return=meta", path, id), env.userJWT, map[string]any{
+			"operation_id": "patch-operation-0001", "revision": 2, "patch": map[string]any{"draft": "typing"},
+			"messages": map[string]any{"keep": 1, "append": []any{playgroundTestMessage("m5", "replaced")}},
+		})
+		require.Equal(t, http.StatusOK, status, response)
+		assert.Equal(t, "s3", response["data"].(map[string]any)["storage"])
+		whole := get(id, "")
+		assert.Equal(t, []string{"m1", "m5"}, playgroundTestMessages(t, whole))
+		assert.Equal(t, "typing", whole["document"].(map[string]any)["draft"])
+
+		// The sweep removes segments nothing lists once they are old enough;
+		// the uncommitted upload goes with its expired upload record.
+		before := len(bucket.keys())
+		require.NoError(t, service.SweepPlaygroundSegments(ctx, objectstore.Current(), time.Now()))
+		assert.Len(t, bucket.keys(), before, "recent segments stay")
+		bucket.age(prefix, 25*time.Hour)
+		require.NoError(t, service.SweepPlaygroundSegments(ctx, objectstore.Current(), time.Now()))
+		assert.Len(t, bucket.keys(), len(get(id, "?segments=1")["segments"].([]any)))
+		require.NoError(t, service.RemoveExpiredObjectUploads(ctx, objectstore.Current(), time.Now().Add(3*time.Hour)))
+		assert.Equal(t, []string{"m1", "m5"}, playgroundTestMessages(t, get(id, "")), "listed segments survive the cleanup")
+
+		// Deleting the conversation queues its whole prefix.
+		status, _ = env.do(t, http.MethodDelete, fmt.Sprintf("%s/%d", path, id), env.userJWT, nil)
+		require.Equal(t, http.StatusOK, status)
+		require.NoError(t, service.RunObjectDeletions(ctx, objectstore.Current(), time.Now()))
+		assert.Empty(t, bucket.keys())
+
+		// Content stored before the bucket was in use moves there.
+		settings := operation_setting.GetObjectStorageSetting()
+		settings.PlaygroundEnabled, settings.SyncEnabled = false, false
+		status, response = env.do(t, http.MethodPost, path, env.userJWT, map[string]any{
+			"operation_id": "create-operation-0002", "title": "Old", "document": playgroundTestDocument(first),
+		})
+		require.Equal(t, http.StatusOK, status, response)
+		old := int64(response["data"].(map[string]any)["id"].(float64))
+		assert.Equal(t, "db", response["data"].(map[string]any)["storage"])
+		session := model.ChatSyncSession{UserId: env.userID, SessionId: "legacy-session", Name: "Old chat", Content: "old content",
+			ContentHash: chatSyncHash("old content"), Size: 11, Storage: model.StorageDatabase, CreatedAt: 1, UpdatedAt: 1}
+		require.NoError(t, model.DB.Create(&session).Error)
+		settings.PlaygroundEnabled, settings.SyncEnabled = true, true
+		require.NoError(t, service.MoveContentToObjects(ctx, time.Now().Add(time.Minute)))
+		moved := get(old, "")
+		assert.Equal(t, "s3", moved["storage"])
+		assert.Equal(t, float64(1), moved["revision"], "moving does not change the revision")
+		assert.Equal(t, []string{"m1"}, playgroundTestMessages(t, moved))
+		require.NoError(t, model.DB.First(&session, session.Id).Error)
+		assert.Equal(t, model.StorageObject, session.Storage)
+		assert.Empty(t, session.Content)
+		status, response = env.do(t, http.MethodPost, "/api/user/chat-sessions/fetch", env.userJWT, map[string]any{"session_ids": []string{"legacy-session"}})
+		require.Equal(t, http.StatusOK, status, response)
+		assert.Equal(t, "old content", response["data"].(map[string]any)["sessions"].([]any)[0].(map[string]any)["content"])
+	})
+}

@@ -58,6 +58,16 @@ type ObjectInfo struct {
 	// ChecksumSHA256 is the hex SHA-256 the object was uploaded with, or ""
 	// when the bucket does not report it.
 	ChecksumSHA256 string
+	LastModified   time.Time
+}
+
+// ObjectVersion is one stored version of an object. VersionId is "" when the
+// bucket does not list versions.
+type ObjectVersion struct {
+	Key          string
+	VersionId    string
+	LastModified time.Time
+	Latest       bool
 }
 
 var (
@@ -222,7 +232,7 @@ func (s *Store) Head(ctx context.Context, key string) (ObjectInfo, error) {
 		}
 		return ObjectInfo{}, err
 	}
-	info := ObjectInfo{Size: aws.ToInt64(output.ContentLength)}
+	info := ObjectInfo{Size: aws.ToInt64(output.ContentLength), LastModified: aws.ToTime(output.LastModified)}
 	if checksum := aws.ToString(output.ChecksumSHA256); checksum != "" {
 		if sum, err := base64.StdEncoding.DecodeString(checksum); err == nil && len(sum) == 32 {
 			info.ChecksumSHA256 = hex.EncodeToString(sum)
@@ -307,11 +317,7 @@ func (s *Store) DeletePrefix(ctx context.Context, prefix string) error {
 		return errors.New("prefix must end with /")
 	}
 	err := s.deletePrefixVersions(ctx, prefix)
-	if err == nil {
-		return nil
-	}
-	var apiErr smithy.APIError
-	if !errors.As(err, &apiErr) || (apiErr.ErrorCode() != "NotImplemented" && apiErr.ErrorCode() != "MethodNotAllowed") {
+	if err == nil || !versionsUnsupported(err) {
 		return err
 	}
 	paginator := s3.NewListObjectsV2Paginator(s.client, &s3.ListObjectsV2Input{Bucket: aws.String(s.bucket), Prefix: aws.String(prefix)})
@@ -353,6 +359,68 @@ func (s *Store) deletePrefixVersions(ctx context.Context, prefix string) error {
 		}
 		input.KeyMarker, input.VersionIdMarker = page.NextKeyMarker, page.NextVersionIdMarker
 	}
+}
+
+// ListVersions lists the stored versions under prefix, delete markers left
+// out. A bucket that cannot list versions reports its current objects.
+func (s *Store) ListVersions(ctx context.Context, prefix string) ([]ObjectVersion, error) {
+	var versions []ObjectVersion
+	input := &s3.ListObjectVersionsInput{Bucket: aws.String(s.bucket), Prefix: aws.String(prefix)}
+	for {
+		page, err := s.client.ListObjectVersions(ctx, input)
+		if err != nil {
+			if versionsUnsupported(err) {
+				return s.listCurrent(ctx, prefix)
+			}
+			return nil, err
+		}
+		for _, version := range page.Versions {
+			versions = append(versions, ObjectVersion{
+				Key:          aws.ToString(version.Key),
+				VersionId:    aws.ToString(version.VersionId),
+				LastModified: aws.ToTime(version.LastModified),
+				Latest:       aws.ToBool(version.IsLatest),
+			})
+		}
+		if !aws.ToBool(page.IsTruncated) {
+			return versions, nil
+		}
+		input.KeyMarker, input.VersionIdMarker = page.NextKeyMarker, page.NextVersionIdMarker
+	}
+}
+
+func (s *Store) listCurrent(ctx context.Context, prefix string) ([]ObjectVersion, error) {
+	var versions []ObjectVersion
+	paginator := s3.NewListObjectsV2Paginator(s.client, &s3.ListObjectsV2Input{Bucket: aws.String(s.bucket), Prefix: aws.String(prefix)})
+	for paginator.HasMorePages() {
+		page, err := paginator.NextPage(ctx)
+		if err != nil {
+			return nil, err
+		}
+		for _, object := range page.Contents {
+			versions = append(versions, ObjectVersion{Key: aws.ToString(object.Key), LastModified: aws.ToTime(object.LastModified), Latest: true})
+		}
+	}
+	return versions, nil
+}
+
+// DeleteVersions removes exactly the listed versions: a version stored after
+// the listing stays. Without a version id the current object goes.
+func (s *Store) DeleteVersions(ctx context.Context, versions []ObjectVersion) error {
+	identifiers := make([]types.ObjectIdentifier, 0, len(versions))
+	for _, version := range versions {
+		identifier := types.ObjectIdentifier{Key: aws.String(version.Key)}
+		if version.VersionId != "" {
+			identifier.VersionId = aws.String(version.VersionId)
+		}
+		identifiers = append(identifiers, identifier)
+	}
+	return s.deleteIdentifiers(ctx, identifiers)
+}
+
+func versionsUnsupported(err error) bool {
+	var apiErr smithy.APIError
+	return errors.As(err, &apiErr) && (apiErr.ErrorCode() == "NotImplemented" || apiErr.ErrorCode() == "MethodNotAllowed")
 }
 
 // deleteIdentifiers deletes in batches of the 1000 objects S3 allows.

@@ -2,6 +2,8 @@ package service
 
 import (
 	"context"
+	"errors"
+	"path"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -74,6 +76,121 @@ func cleanObjectStorage() {
 	}
 	if err := RunObjectDeletions(ctx, store, time.Now()); err != nil {
 		logger.LogWarn(ctx, common.LogText("object deletion queue failed: %v", err))
+	}
+	if err := MoveContentToObjects(ctx, time.Now().Add(objectMigrationBudget)); err != nil {
+		logger.LogWarn(ctx, common.LogText("moving content to object storage failed: %v", err))
+	}
+	if last := lastSegmentSweep.Load(); time.Since(time.Unix(last, 0)) >= playgroundSweepInterval {
+		if err := SweepPlaygroundSegments(ctx, store, time.Now()); err != nil {
+			logger.LogWarn(ctx, common.LogText("playground segment sweep failed: %v", err))
+		} else {
+			lastSegmentSweep.Store(time.Now().Unix())
+		}
+	}
+}
+
+const (
+	// objectMigrationBudget bounds how long one round moves content.
+	objectMigrationBudget = 5 * time.Minute
+	// playgroundSweepInterval is how often the bucket sweep runs, and
+	// playgroundSweepWindow how far back it looks at written conversations.
+	playgroundSweepInterval = 24 * time.Hour
+	playgroundSweepWindow   = 3 * 24 * time.Hour
+)
+
+var lastSegmentSweep atomic.Int64
+
+// MoveContentToObjects moves chat sessions and playground conversations kept
+// in the database to the bucket, for each feature whose storage is on,
+// until none is left or the deadline passes. One that fails to move stays
+// in the database and is tried again next round.
+func MoveContentToObjects(ctx context.Context, deadline time.Time) error {
+	if store := objectstore.SyncStore(); store != nil {
+		afterID := 0
+		for time.Now().Before(deadline) {
+			ids, err := model.ChatSyncSessionsInDatabase(afterID, objectStorageBatch)
+			if err != nil || len(ids) == 0 {
+				if err != nil {
+					return err
+				}
+				break
+			}
+			for _, id := range ids {
+				afterID = id
+				if _, err := model.MoveChatSyncSessionToObject(ctx, store, id); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	if store := objectstore.PlaygroundStore(); store != nil {
+		var afterID int64
+		for time.Now().Before(deadline) {
+			ids, err := model.PlaygroundConversationsInDatabase(afterID, objectStorageBatch)
+			if err != nil || len(ids) == 0 {
+				return err
+			}
+			for _, id := range ids {
+				afterID = id
+				if _, err := model.MovePlaygroundConversationToObjects(store, id); err != nil {
+					if errors.Is(err, model.ErrPlaygroundDamaged) || errors.Is(err, model.ErrPlaygroundInvalid) {
+						// A damaged document stays as it is; opening it reports it.
+						continue
+					}
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// SweepPlaygroundSegments removes segment objects that no conversation lists
+// any more, from conversations written recently: only a write leaves
+// segments behind. An object goes only once it is old enough that no
+// commit can still take it, and only the versions listed, so one uploaded
+// again during the sweep stays.
+func SweepPlaygroundSegments(ctx context.Context, store *objectstore.Store, now time.Time) error {
+	since := now.Add(-playgroundSweepWindow).UnixMilli()
+	cutoff := now.Add(-model.PlaygroundSegmentOrphanAge)
+	var afterID int64
+	for {
+		rows, err := model.RecentObjectPlaygroundConversations(since, afterID, objectStorageBatch)
+		if err != nil || len(rows) == 0 {
+			return err
+		}
+		for _, row := range rows {
+			afterID = row.Id
+			versions, err := store.ListVersions(ctx, model.PlaygroundConversationPrefix(row.UserId, row.Id)+"seg/")
+			if err != nil {
+				return err
+			}
+			// The list is read after the bucket, so a segment committed
+			// meanwhile is seen as listed.
+			listed, err := model.PlaygroundSegmentHashes(row.Id)
+			if err != nil {
+				return err
+			}
+			newest := map[string]time.Time{}
+			for _, version := range versions {
+				if version.LastModified.After(newest[version.Key]) {
+					newest[version.Key] = version.LastModified
+				}
+			}
+			var orphans []objectstore.ObjectVersion
+			for _, version := range versions {
+				hash := strings.TrimSuffix(path.Base(version.Key), ".json.gz")
+				if !listed[hash] && newest[version.Key].Before(cutoff) {
+					orphans = append(orphans, version)
+				}
+			}
+			if err := store.DeleteVersions(ctx, orphans); err != nil {
+				return err
+			}
+		}
+		if len(rows) < objectStorageBatch {
+			return nil
+		}
 	}
 }
 

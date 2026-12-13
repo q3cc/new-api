@@ -107,7 +107,10 @@ func PendingObjectDeletions() (int64, error) {
 	return count, err
 }
 
-var syncObjectKeyPattern = regexp.MustCompile(`^u/(\d+)/sync/([A-Za-z0-9_-]{1,64})/[0-9a-f]{64}\.gz$`)
+var (
+	syncObjectKeyPattern       = regexp.MustCompile(`^u/(\d+)/sync/([A-Za-z0-9_-]{1,64})/[0-9a-f]{64}\.gz$`)
+	playgroundObjectKeyPattern = regexp.MustCompile(`^u/(\d+)/pg/(\d+)/seg/([0-9a-f]{64})\.json\.gz$`)
+)
 
 // ObjectKeyReferenced reports whether stored metadata still points at key.
 // Keys of an unknown shape count as referenced, so they are never removed.
@@ -123,6 +126,14 @@ func ObjectKeyReferenced(key string) (bool, error) {
 			Count(&count).Error
 		return count > 0, err
 	}
+	if match := playgroundObjectKeyPattern.FindStringSubmatch(key); match != nil {
+		id, err := strconv.ParseInt(match[2], 10, 64)
+		if err != nil {
+			return true, err
+		}
+		hashes, err := PlaygroundSegmentHashes(id)
+		return hashes[match[3]], err
+	}
 	return true, nil
 }
 
@@ -133,6 +144,11 @@ func userObjectPrefixWithTx(tx *gorm.DB, userID int, storageEnabled bool, now in
 		var count int64
 		if err := tx.Model(&ChatSyncSession{}).Where("user_id = ? AND storage = ?", userID, StorageObject).Count(&count).Error; err != nil {
 			return err
+		}
+		if count == 0 {
+			if err := tx.Model(&PlaygroundConversation{}).Unscoped().Where("user_id = ? AND storage = ?", userID, StorageObject).Count(&count).Error; err != nil {
+				return err
+			}
 		}
 		if count == 0 {
 			return nil

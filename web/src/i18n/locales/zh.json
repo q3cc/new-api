@@ -8897,6 +8897,7 @@
     "The value must be between {{min}} and {{max}}": "取值必须在 {{min}} 到 {{max}} 之间",
     "Cloud storage is unavailable. Try again later.": "云存储暂不可用，请稍后重试。",
     "Cloud storage is not enabled on this site.": "本站未开启云存储。",
-    "Daily cloud transfer limit reached. Try again tomorrow.": "今日云存储传输额度已用完，请明天再试。"
+    "Daily cloud transfer limit reached. Try again tomorrow.": "今日云存储传输额度已用完，请明天再试。",
+    "A part of this conversation did not reach cloud storage. Save again.": "会话的部分内容未能上传到云存储，请重新保存。"
   }
 }

@@ -56,6 +56,8 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"PATCH /api/playground/conversations/:id":                                accessTokenSessionRule,
 	"POST /pg/chat/completions":                                              accessTokenSessionRule,
 	"DELETE /api/playground/conversations/:id":                               accessTokenSessionRule,
+	"POST /api/playground/conversations/:id/segments/intent":                 accessTokenSessionRule,
+	"POST /api/playground/conversations/:id/segments/sign":                   accessTokenSessionRule,
 	"GET /api/trial-credit/types":                                            accessTokenScopeRule("user:read"),
 	"GET /api/trial-credit/config":                                           accessTokenScopeRule("option:read"),
 	"PUT /api/trial-credit/config":                                           accessTokenScopeRule("option:write"),

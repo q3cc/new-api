@@ -22,6 +22,7 @@ import { getServerErrorStatus } from '@/lib/server-error-message'
 import { useAuthStore } from '@/stores/auth-store'
 
 import type { ModelCapability } from '../compression-api'
+import { segmentsSupported } from '../conversation-segments'
 import {
   applyConversationPatch,
   changedDocumentKeys,
@@ -32,6 +33,7 @@ import {
   parseConversation,
   patchConversation,
   writeConversation,
+  writeConversationSegments,
   type ConversationDocument,
   type ConversationPatch,
   type ConversationWrite,
@@ -567,6 +569,37 @@ export class ConversationWorkspace {
       Math.max(2000, this.retryAfter - Date.now(), delay)
     )
   }
+  // A conversation kept in cloud storage is saved whole, as segments the
+  // browser uploads itself, so only changed segments travel; a patch is
+  // applied to the copy it was built against first. Without that copy, or
+  // where the browser cannot build segments, the server takes the change.
+  private send(
+    entry: ConversationEntry,
+    write: ConversationWrite | ConversationPatch
+  ) {
+    const signal = this.controller.signal
+    const base = entry.saved
+    if (entry.row.id && entry.row.storage === 's3' && segmentsSupported()) {
+      if (!isConversationPatch(write)) {
+        return writeConversationSegments(entry.row.id, write, signal)
+      }
+      if (base) {
+        return writeConversationSegments(
+          entry.row.id,
+          {
+            operation_id: write.operation_id,
+            revision: write.revision,
+            title: write.title ?? base.title,
+            document: applyConversationPatch(base.document, write),
+          },
+          signal
+        )
+      }
+    }
+    return isConversationPatch(write)
+      ? patchConversation(entry.row.id, write, signal)
+      : writeConversation(entry.row.id || null, write, signal)
+  }
   flush(key: string): Promise<boolean> {
     const version = this.snapshot.entries[key]?.localVersion ?? 0
     const task = this.taskQueue
@@ -607,13 +640,7 @@ export class ConversationWorkspace {
     await this.pendingCache.write(entry)
     if (!this.isActive() || !this.snapshot.entries[key]) return false
     try {
-      const saved = isConversationPatch(write)
-        ? await patchConversation(entry.row.id, write, this.controller.signal)
-        : await writeConversation(
-            entry.row.id || null,
-            write,
-            this.controller.signal
-          )
+      const saved = await this.send(entry, write)
       const current = this.snapshot.entries[key]
       if (!this.isActive() || !current) return false
       const dirty = current.localVersion !== sentVersion
