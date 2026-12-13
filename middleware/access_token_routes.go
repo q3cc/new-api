@@ -97,6 +97,7 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	// Synced chats belong to a signed-in client or browser, not to scripts.
 	"GET /api/user/chat-sessions":                  accessTokenSessionRule,
 	"POST /api/user/chat-sessions/fetch":           accessTokenSessionRule,
+	"POST /api/user/chat-sessions/intent":          accessTokenSessionRule,
 	"PUT /api/user/chat-sessions":                  accessTokenSessionRule,
 	"DELETE /api/user/chat-sessions/:session_id":   accessTokenSessionRule,
 	"GET /api/user/self/groups":                    accessTokenScopeRule("profile:read"),

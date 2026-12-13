@@ -118,9 +118,11 @@ func newClientDeviceTestEnv(t *testing.T, kind, dsn string) *clientDeviceTestEnv
 	})
 	tables := []any{&model.User{}, &model.UserSession{}, &model.Log{}, &model.AuditLog{}, &model.CasbinRule{}, &model.AuthzRole{},
 		&model.UserAccessToken{}, &model.Option{}, &model.AuthFlow{}, &model.TwoFA{}, &model.TwoFABackupCode{},
-		&model.PasskeyCredential{}, &model.UserOAuthBinding{}, &model.ClientDeviceAuthorization{}, &model.ClientDevice{}, &model.ChatSyncSession{}}
+		&model.PasskeyCredential{}, &model.UserOAuthBinding{}, &model.ClientDeviceAuthorization{}, &model.ClientDevice{}, &model.ChatSyncSession{},
+		&model.ObjectUpload{}, &model.ObjectDeletion{}, &model.PlaygroundConversation{}, &model.PlaygroundImport{},
+		&model.PlaygroundUploadChunk{}, &model.PlaygroundPreference{}}
 	require.NoError(t, db.AutoMigrate(tables...))
-	require.NoError(t, db.AutoMigrate(&model.ClientDeviceAuthorization{}, &model.ClientDevice{}, &model.ChatSyncSession{}), "a second migration must be a no-op")
+	require.NoError(t, db.AutoMigrate(&model.ClientDeviceAuthorization{}, &model.ClientDevice{}, &model.ChatSyncSession{}, &model.ObjectUpload{}, &model.ObjectDeletion{}), "a second migration must be a no-op")
 	require.NoError(t, authz.Init(db))
 
 	user := model.User{Username: "device-owner", Password: "placeholder", AffCode: "device-owner", Role: common.RoleCommonUser, Status: common.UserStatusEnabled, AuthVersion: 1, Group: "default"}
@@ -141,6 +143,7 @@ func newClientDeviceTestEnv(t *testing.T, kind, dsn string) *clientDeviceTestEnv
 	selfRoute.DELETE("/client-devices/:id", RevokeClientDevice)
 	selfRoute.GET("/chat-sessions", ListChatSyncSessions)
 	selfRoute.POST("/chat-sessions/fetch", FetchChatSyncSessions)
+	selfRoute.POST("/chat-sessions/intent", IntentChatSyncSessions)
 	selfRoute.PUT("/chat-sessions", UploadChatSyncSessions)
 	selfRoute.DELETE("/chat-sessions/:session_id", DeleteChatSyncSession)
 	return &clientDeviceTestEnv{router: router, userJWT: jwt, user: identity, userID: user.Id}

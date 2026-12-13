@@ -131,6 +131,7 @@ func SetApiRouter(router *gin.Engine) {
 				selfRoute.DELETE("/client-devices/:id", controller.RevokeClientDevice)
 				selfRoute.GET("/chat-sessions", controller.ListChatSyncSessions)
 				selfRoute.POST("/chat-sessions/fetch", middleware.ChatSyncRateLimit(), controller.FetchChatSyncSessions)
+				selfRoute.POST("/chat-sessions/intent", middleware.ChatSyncRateLimit(), controller.IntentChatSyncSessions)
 				selfRoute.PUT("/chat-sessions", middleware.ChatSyncRateLimit(), controller.UploadChatSyncSessions)
 				selfRoute.DELETE("/chat-sessions/:session_id", controller.DeleteChatSyncSession)
 				selfRoute.GET("/self/groups", controller.GetUserGroups)

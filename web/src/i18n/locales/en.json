@@ -8893,6 +8893,10 @@
     "Top-up bonus progress": "Top-up bonus progress",
     "Bonus {{bonus}}": "Bonus {{bonus}}",
     "Top up {{remaining}} more to reach {{amount}} for a total bonus of {{bonus}}": "Top up {{remaining}} more to reach {{amount}} for a total bonus of {{bonus}}",
-    "Top tier reached, all bonuses received": "Top tier reached, all bonuses received"
+    "Top tier reached, all bonuses received": "Top tier reached, all bonuses received",
+    "The value must be between {{min}} and {{max}}": "The value must be between {{min}} and {{max}}",
+    "Cloud storage is unavailable. Try again later.": "Cloud storage is unavailable. Try again later.",
+    "Cloud storage is not enabled on this site.": "Cloud storage is not enabled on this site.",
+    "Daily cloud transfer limit reached. Try again tomorrow.": "Daily cloud transfer limit reached. Try again tomorrow."
   }
 }

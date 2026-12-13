@@ -1042,9 +1042,15 @@ func (user *User) HardDelete() (int64, error) {
 		if err := deleteUserAuthenticationData(tx, user.Id); err != nil {
 			return err
 		}
-		// Chats the user synced from a client leave with the account.
-		if err := tx.Where("user_id = ?", user.Id).Delete(&ChatSyncSession{}).Error; err != nil {
+		// Chats the user synced from a client or kept in the playground leave
+		// with the account, and so does whatever of them the bucket holds.
+		if err := userObjectPrefixWithTx(tx, user.Id, operation_setting.GetObjectStorageSetting().Enabled, common.GetTimestamp()); err != nil {
 			return err
+		}
+		for _, chats := range []any{&ChatSyncSession{}, &PlaygroundConversation{}, &PlaygroundImport{}, &PlaygroundUploadChunk{}, &PlaygroundPreference{}} {
+			if err := tx.Unscoped().Where("user_id = ?", user.Id).Delete(chats).Error; err != nil {
+				return err
+			}
 		}
 		return tx.Unscoped().Delete(user).Error
 	})

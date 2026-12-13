@@ -190,6 +190,7 @@ func main() {
 
 	// Playground upload cleanup (hourly, removes chunks nobody resumed in 7 days)
 	service.StartPlaygroundUploadCleanupTask()
+	service.StartObjectStorageTask()
 
 	// Ticket auto close (every minute, closes tickets whose last support reply waited 30 minutes for the user)
 	service.StartTicketAutoCloseTask()

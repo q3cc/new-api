@@ -8893,6 +8893,10 @@
     "Top-up bonus progress": "Tiến độ thưởng nạp tiền",
     "Bonus {{bonus}}": "Thưởng {{bonus}}",
     "Top up {{remaining}} more to reach {{amount}} for a total bonus of {{bonus}}": "Nạp thêm {{remaining}} để đạt mốc {{amount}}, tổng thưởng {{bonus}}",
-    "Top tier reached, all bonuses received": "Đã đạt mốc cao nhất, đã nhận đủ mọi khoản thưởng"
+    "Top tier reached, all bonuses received": "Đã đạt mốc cao nhất, đã nhận đủ mọi khoản thưởng",
+    "The value must be between {{min}} and {{max}}": "Giá trị phải nằm trong khoảng {{min}} đến {{max}}",
+    "Cloud storage is unavailable. Try again later.": "Bộ nhớ đám mây hiện không khả dụng. Vui lòng thử lại sau.",
+    "Cloud storage is not enabled on this site.": "Trang này chưa bật bộ nhớ đám mây.",
+    "Daily cloud transfer limit reached. Try again tomorrow.": "Đã đạt giới hạn truyền dữ liệu đám mây trong ngày. Vui lòng thử lại vào ngày mai."
   }
 }

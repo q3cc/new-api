@@ -1,14 +1,28 @@
 package controller
 
 import (
+	"bytes"
+	"compress/gzip"
+	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
+	"encoding/xml"
+	"io"
+	"maps"
 	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/objectstore"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -140,5 +154,225 @@ func TestChatSyncLimitsAndAccess(t *testing.T) {
 			assert.Equal(t, http.StatusForbidden, status)
 			assert.Equal(t, "CHAT_SYNC_DISABLED", response["code"])
 		})
+	})
+}
+
+// fakeBucket is an in-memory S3 endpoint, path style, that enforces the
+// signed checksum and length of an upload the way the bucket does.
+type fakeBucket struct {
+	mu      sync.Mutex
+	objects map[string][]byte
+}
+
+func (b *fakeBucket) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	_, key, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, "/"), "/")
+	switch {
+	case r.Method == http.MethodPost && r.URL.Query().Has("delete"):
+		var request struct {
+			Objects []struct {
+				Key string `xml:"Key"`
+			} `xml:"Object"`
+		}
+		body, _ := io.ReadAll(r.Body)
+		_ = xml.Unmarshal(body, &request)
+		for _, object := range request.Objects {
+			delete(b.objects, object.Key)
+		}
+		_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?><DeleteResult></DeleteResult>`))
+	case r.Method == http.MethodGet && r.URL.Query().Has("versions"):
+		prefix := r.URL.Query().Get("prefix")
+		var listing strings.Builder
+		listing.WriteString(`<?xml version="1.0" encoding="UTF-8"?><ListVersionsResult><IsTruncated>false</IsTruncated>`)
+		for stored := range b.objects {
+			if strings.HasPrefix(stored, prefix) {
+				listing.WriteString("<Version><Key>" + stored + "</Key><VersionId>null</VersionId></Version>")
+			}
+		}
+		listing.WriteString("</ListVersionsResult>")
+		_, _ = w.Write([]byte(listing.String()))
+	case r.Method == http.MethodPut:
+		body, _ := io.ReadAll(r.Body)
+		sum := sha256.Sum256(body)
+		if r.Header.Get("X-Amz-Checksum-Sha256") != base64.StdEncoding.EncodeToString(sum[:]) || r.ContentLength != int64(len(body)) {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		b.objects[key] = body
+	case r.Method == http.MethodHead || r.Method == http.MethodGet:
+		data, ok := b.objects[key]
+		if !ok {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+		if r.Method == http.MethodGet {
+			_, _ = w.Write(data)
+		}
+	default:
+		w.WriteHeader(http.StatusMethodNotAllowed)
+	}
+}
+
+func (b *fakeBucket) keys() []string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return slices.Sorted(maps.Keys(b.objects))
+}
+
+// useFakeBucket points chat sync at a fake bucket for one test.
+func useFakeBucket(t *testing.T) *fakeBucket {
+	t.Helper()
+	bucket := &fakeBucket{objects: map[string][]byte{}}
+	server := httptest.NewServer(bucket)
+	settings := operation_setting.GetObjectStorageSetting()
+	previous := *settings
+	*settings = operation_setting.ObjectStorageSetting{
+		Enabled: true, Endpoint: server.URL, Region: "us-east-1", Bucket: "chats", PathStyle: true,
+		AccessKeyId: "test-access", Secret: "test-secret", PresignTTLSeconds: 300, SyncEnabled: true,
+		DailyDownloadMegabytesPerUser: 1, DailyUploadMegabytesPerUser: 100,
+	}
+	t.Cleanup(func() {
+		*settings = previous
+		server.Close()
+	})
+	return bucket
+}
+
+func gzipText(t *testing.T, text string) ([]byte, string) {
+	t.Helper()
+	var compressed bytes.Buffer
+	writer := gzip.NewWriter(&compressed)
+	_, err := writer.Write([]byte(text))
+	require.NoError(t, err)
+	require.NoError(t, writer.Close())
+	sum := sha256.Sum256(compressed.Bytes())
+	return compressed.Bytes(), hex.EncodeToString(sum[:])
+}
+
+// sendSigned performs a signed bucket request the way a client does.
+func sendSigned(t *testing.T, signed map[string]any, body []byte) (int, []byte) {
+	t.Helper()
+	request, err := http.NewRequest(signed["method"].(string), signed["url"].(string), bytes.NewReader(body))
+	require.NoError(t, err)
+	if headers, ok := signed["headers"].(map[string]any); ok {
+		for name, value := range headers {
+			if !strings.EqualFold(name, "Content-Length") {
+				request.Header.Set(name, value.(string))
+			}
+		}
+	}
+	response, err := http.DefaultClient.Do(request)
+	require.NoError(t, err)
+	defer response.Body.Close()
+	data, err := io.ReadAll(response.Body)
+	require.NoError(t, err)
+	return response.StatusCode, data
+}
+
+func TestChatSyncObjectStorage(t *testing.T) {
+	runClientDeviceDialects(t, func(t *testing.T, env *clientDeviceTestEnv) {
+		bucket := useFakeBucket(t)
+		ctx := t.Context()
+		intent := func(sessions ...map[string]any) map[string]map[string]any {
+			status, response := env.do(t, http.MethodPost, "/api/user/chat-sessions/intent", env.userJWT, map[string]any{"sessions": sessions})
+			require.Equal(t, http.StatusOK, status, response)
+			byID := map[string]map[string]any{}
+			for _, item := range response["data"].(map[string]any)["sessions"].([]any) {
+				byID[item.(map[string]any)["session_id"].(string)] = item.(map[string]any)
+			}
+			return byID
+		}
+		commit := func(id, content, objectSha string, size int, baseHash string) map[string]any {
+			return env.upload(t, env.userJWT, "Laptop", map[string]any{
+				"session_id": id, "name": "Chat " + id, "message_count": 2, "base_hash": baseHash,
+				"content_hash": chatSyncHash(content), "object_sha256": objectSha, "object_size": size,
+			})[id]
+		}
+
+		status, response := env.do(t, http.MethodGet, "/api/user/chat-sessions", env.userJWT, nil)
+		require.Equal(t, http.StatusOK, status)
+		assert.Equal(t, true, response["data"].(map[string]any)["object_storage"])
+
+		// Upload: sign, send the bytes straight to the bucket, commit.
+		first := `{"messages":["hello"]}`
+		data, sha := gzipText(t, first)
+		signed := intent(map[string]any{"session_id": "s-1", "object_sha256": sha, "object_size": len(data)})["s-1"]
+		require.Equal(t, "upload", signed["status"])
+		code, _ := sendSigned(t, signed["upload"].(map[string]any), []byte("tampered bytes"))
+		assert.Equal(t, http.StatusBadRequest, code, "the bucket refuses bytes other than the signed ones")
+		code, _ = sendSigned(t, signed["upload"].(map[string]any), data)
+		require.Equal(t, http.StatusOK, code)
+		result := commit("s-1", first, sha, len(data), "")
+		assert.Equal(t, model.ChatSyncSaved, result["status"])
+		assert.Equal(t, chatSyncHash(first), result["content_hash"], "clients keep comparing the hash of the uncompressed content")
+
+		// A commit of an object nobody uploaded is refused per session.
+		_, missingSha := gzipText(t, "never sent")
+		assert.Equal(t, "missing", commit("s-2", "never sent", missingSha, 30, "")["status"])
+
+		// Signing the stored object again needs no upload.
+		assert.Equal(t, "exists", intent(map[string]any{"session_id": "s-1", "object_sha256": sha, "object_size": len(data)})["s-1"]["status"])
+
+		// A direct client downloads from the bucket; an older one gets content.
+		status, response = env.do(t, http.MethodPost, "/api/user/chat-sessions/fetch", env.userJWT, map[string]any{"session_ids": []string{"s-1"}, "direct": true})
+		require.Equal(t, http.StatusOK, status, response)
+		fetched := response["data"].(map[string]any)["sessions"].([]any)[0].(map[string]any)
+		assert.NotContains(t, fetched, "content")
+		code, body := sendSigned(t, fetched["download"].(map[string]any), nil)
+		require.Equal(t, http.StatusOK, code)
+		assert.Equal(t, data, body)
+		_, response = env.do(t, http.MethodPost, "/api/user/chat-sessions/fetch", env.userJWT, map[string]any{"session_ids": []string{"s-1"}})
+		assert.Equal(t, first, response["data"].(map[string]any)["sessions"].([]any)[0].(map[string]any)["content"])
+
+		// An older client's upload lands in the bucket too.
+		results := env.upload(t, env.userJWT, "Phone", chatSession("s-3", `{"v":"old client"}`, ""))
+		assert.Equal(t, model.ChatSyncSaved, results["s-3"]["status"])
+		assert.Equal(t, chatSyncHash(`{"v":"old client"}`), results["s-3"]["content_hash"])
+		require.Len(t, bucket.keys(), 2)
+
+		// Replacing and deleting queue the old objects; the queue removes them.
+		second := `{"messages":["hello","again"]}`
+		data2, sha2 := gzipText(t, second)
+		signed = intent(map[string]any{"session_id": "s-1", "object_sha256": sha2, "object_size": len(data2)})["s-1"]
+		code, _ = sendSigned(t, signed["upload"].(map[string]any), data2)
+		require.Equal(t, http.StatusOK, code)
+		assert.Equal(t, model.ChatSyncSaved, commit("s-1", second, sha2, len(data2), chatSyncHash(first))["status"])
+		status, _ = env.do(t, http.MethodDelete, "/api/user/chat-sessions/s-3", env.userJWT, nil)
+		require.Equal(t, http.StatusOK, status)
+		store := objectstore.Current()
+		require.NoError(t, service.RunObjectDeletions(ctx, store, time.Now()))
+		assert.Equal(t, []string{objectstore.SyncSessionKey(env.userID, "s-1", sha2)}, bucket.keys())
+
+		// An upload nobody committed is removed once its record expires.
+		orphan, orphanSha := gzipText(t, "abandoned")
+		signed = intent(map[string]any{"session_id": "s-4", "object_sha256": orphanSha, "object_size": len(orphan)})["s-4"]
+		code, _ = sendSigned(t, signed["upload"].(map[string]any), orphan)
+		require.Equal(t, http.StatusOK, code)
+		require.NoError(t, service.RemoveExpiredObjectUploads(ctx, store, time.Now().Add(2*time.Hour)))
+		assert.Equal(t, []string{objectstore.SyncSessionKey(env.userID, "s-1", sha2)}, bucket.keys())
+
+		// Downloads count against the daily allowance (1 MiB here).
+		noise := make([]byte, 1600<<10)
+		_, err := rand.Read(noise)
+		require.NoError(t, err)
+		large := base64.StdEncoding.EncodeToString(noise)
+		largeData, largeSha := gzipText(t, large)
+		require.Greater(t, len(largeData), 1<<20)
+		signed = intent(map[string]any{"session_id": "s-5", "object_sha256": largeSha, "object_size": len(largeData)})["s-5"]
+		code, _ = sendSigned(t, signed["upload"].(map[string]any), largeData)
+		require.Equal(t, http.StatusOK, code)
+		require.Equal(t, model.ChatSyncSaved, commit("s-5", large, largeSha, len(largeData), "")["status"])
+		status, response = env.do(t, http.MethodPost, "/api/user/chat-sessions/fetch", env.userJWT, map[string]any{"session_ids": []string{"s-5"}, "direct": true})
+		assert.Equal(t, http.StatusTooManyRequests, status)
+		assert.Equal(t, "OBJECT_QUOTA_EXCEEDED", response["code"])
+
+		// Deleting the account removes everything it kept in the bucket.
+		require.NoError(t, model.DB.AutoMigrate(&model.ExternalIdentityClaim{}, &model.Token{}))
+		_, err = (&model.User{Id: env.userID}).HardDelete()
+		require.NoError(t, err)
+		require.NoError(t, service.RunObjectDeletions(ctx, store, time.Now()))
+		assert.Empty(t, bucket.keys())
 	})
 }
