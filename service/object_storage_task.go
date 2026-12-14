@@ -115,6 +115,9 @@ func MoveContentToObjects(ctx context.Context, deadline time.Time) error {
 				break
 			}
 			for _, id := range ids {
+				if !time.Now().Before(deadline) || objectstore.SyncStore() != store {
+					return nil
+				}
 				afterID = id
 				if _, err := model.MoveChatSyncSessionToObject(ctx, store, id); err != nil {
 					return err
@@ -130,6 +133,9 @@ func MoveContentToObjects(ctx context.Context, deadline time.Time) error {
 				return err
 			}
 			for _, id := range ids {
+				if !time.Now().Before(deadline) || objectstore.PlaygroundStore() != store {
+					return nil
+				}
 				afterID = id
 				if _, err := model.MovePlaygroundConversationToObjects(store, id); err != nil {
 					if errors.Is(err, model.ErrPlaygroundDamaged) || errors.Is(err, model.ErrPlaygroundInvalid) {

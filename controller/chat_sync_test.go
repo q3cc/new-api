@@ -461,6 +461,7 @@ func TestChatSyncReadAfterDisable(t *testing.T) {
 		cfg.SyncEnabled = false
 		for _, enabled := range []bool{true, false} {
 			cfg.Enabled = enabled
+			cfg.SyncEnabled = !enabled
 			status, body := env.do(t, http.MethodPost, "/api/user/chat-sessions/fetch", env.userJWT, map[string]any{"session_ids": []string{"rev"}})
 			require.Equal(t, http.StatusOK, status, body)
 			assert.Equal(t, "A", body["data"].(map[string]any)["sessions"].([]any)[0].(map[string]any)["content"])
@@ -471,6 +472,12 @@ func TestChatSyncReadAfterDisable(t *testing.T) {
 		require.Len(t, rows, 1)
 		assert.Equal(t, model.StorageDatabase, rows[0].Storage)
 		assert.Equal(t, "B", string(rows[0].Content))
+		cfg.Enabled = true
+		require.NoError(t, service.MoveContentToObjects(t.Context(), time.Now().Add(time.Minute)))
+		require.NoError(t, service.RunObjectDeletions(t.Context(), objectstore.Current(), time.Now()))
+		status, body := env.do(t, http.MethodPost, "/api/user/chat-sessions/fetch", env.userJWT, map[string]any{"session_ids": []string{"rev"}})
+		require.Equal(t, http.StatusOK, status, body)
+		assert.Equal(t, "B", body["data"].(map[string]any)["sessions"].([]any)[0].(map[string]any)["content"])
 	})
 }
 

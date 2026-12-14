@@ -76,13 +76,19 @@ var (
 	currentStore *Store
 )
 
-// Current returns the configured bucket, or nil when object storage is off or
-// incomplete. The store is rebuilt when the settings change.
+// Current is the bucket for active background tasks. Turning off object
+// storage pauses them without cutting off reads of already migrated rows.
 func Current() *Store {
-	settings := operation_setting.GetObjectStorageSetting()
-	if !settings.Enabled {
+	if !operation_setting.GetObjectStorageSetting().Enabled {
 		return nil
 	}
+	return ReadStore()
+}
+
+// ReadStore resolves the bucket for an existing object independently of
+// where new writes go. A rollback must retain the bucket configuration.
+func ReadStore() *Store {
+	settings := operation_setting.GetObjectStorageSetting()
 	accessKeyID, secret := settings.ObjectStorageCredentials()
 	endpoint := strings.TrimRight(strings.TrimSpace(settings.Endpoint), "/")
 	bucket := strings.TrimSpace(settings.Bucket)

@@ -32,6 +32,9 @@ func playgroundError(c *gin.Context, err error) {
 		status, message = http.StatusBadRequest, common.NewMessage(err.Error())
 	case errors.As(err, &maxBytes), errors.Is(err, model.ErrPlaygroundTooLarge):
 		status, message = http.StatusRequestEntityTooLarge, common.NewMessage(model.ErrPlaygroundTooLarge.Error())
+	case errors.Is(err, model.ErrPlaygroundStorageDisabled):
+		common.ApiErrorStatus(c, http.StatusConflict, common.NewMessage(err.Error()), gin.H{"code": "OBJECT_STORAGE_DISABLED"})
+		return
 	case errors.Is(err, model.ErrPlaygroundSegmentMissing):
 		common.ApiErrorStatus(c, http.StatusConflict, common.NewMessage(err.Error()), gin.H{"code": "SEGMENT_MISSING"})
 		return
@@ -224,7 +227,7 @@ const playgroundSegmentBatch = 64
 // chargePlaygroundSegments counts segments against the user's daily download
 // allowance, answering the request when they do not fit.
 func chargePlaygroundSegments(c *gin.Context, userId int, id int64, segments []model.PlaygroundSegment) bool {
-	store := objectstore.Current()
+	store := objectstore.ReadStore()
 	if store == nil {
 		playgroundError(c, model.ErrPlaygroundStorageUnavailable)
 		return false
@@ -272,7 +275,11 @@ func SignPlaygroundSegments(c *gin.Context) {
 	if !chargePlaygroundSegments(c, userId, id, wanted) {
 		return
 	}
-	store := objectstore.Current()
+	store := objectstore.ReadStore()
+	if store == nil {
+		playgroundError(c, model.ErrPlaygroundStorageUnavailable)
+		return
+	}
 	downloads := make(map[string]objectstore.SignedRequest, len(wanted))
 	for _, segment := range wanted {
 		download, err := store.PresignGet(c.Request.Context(), segment.ObjectKey(userId, id))
@@ -306,10 +313,10 @@ func IntentPlaygroundSegments(c *gin.Context) {
 		playgroundError(c, err)
 		return
 	}
-	store := objectstore.Current()
+	store := objectstore.PlaygroundStore()
 	if segments == nil || store == nil {
 		// Only a conversation kept in the bucket takes uploaded segments.
-		common.ApiErrorStatus(c, http.StatusConflict, common.NewMessage("Cloud storage is not enabled on this site."), gin.H{"code": "OBJECT_STORAGE_DISABLED"})
+		playgroundError(c, model.ErrPlaygroundStorageDisabled)
 		return
 	}
 	listed := make(map[string]model.PlaygroundSegment, len(segments))

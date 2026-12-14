@@ -16,6 +16,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/pkg/objectstore"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"gorm.io/gorm"
 )
 
@@ -37,6 +38,8 @@ const (
 )
 
 var (
+	// ErrPlaygroundStorageDisabled tells the browser to retry as a whole document.
+	ErrPlaygroundStorageDisabled = errors.New("Cloud storage is not enabled on this site.")
 	// ErrPlaygroundStorageUnavailable reports that the bucket holding a
 	// conversation cannot be reached or is no longer configured.
 	ErrPlaygroundStorageUnavailable = errors.New("Cloud storage is unavailable. Try again later.")
@@ -246,35 +249,53 @@ func playgroundSegmentColumns(rest []byte, segments []PlaygroundSegment, documen
 	}, nil
 }
 
-// playgroundStoredColumns stores a whole document where the conversation
-// keeps it: a conversation in the bucket stays there, and with playground
-// storage on any other moves there.
+// A complete save after rollback moves the row back to the database.
+// Missing configuration while writes are enabled is an outage, not a rollback.
 func playgroundStoredColumns(row *PlaygroundConversation, document []byte) (map[string]any, error) {
-	if row.Storage == StorageObject {
-		store := objectstore.Current()
-		if store == nil {
+	settings := operation_setting.GetObjectStorageSetting()
+	if !settings.Enabled || !settings.PlaygroundEnabled || row.Id == 0 {
+		return playgroundPlainColumns(document), nil
+	}
+	store := objectstore.PlaygroundStore()
+	if store == nil {
+		if row.Storage == StorageObject {
 			return nil, ErrPlaygroundStorageUnavailable
 		}
-		current, err := row.segments()
-		if err != nil {
-			current = nil
-		}
-		return playgroundObjectColumns(store, row.UserId, row.Id, document, current)
+		return playgroundPlainColumns(document), nil
 	}
-	if store := objectstore.PlaygroundStore(); store != nil && row.Id != 0 {
-		return playgroundObjectColumns(store, row.UserId, row.Id, document, nil)
+	current, err := row.segments()
+	if err != nil {
+		return nil, err
 	}
-	return playgroundPlainColumns(document), nil
+	return playgroundObjectColumns(store, row.UserId, row.Id, document, current)
+}
+
+// Retire only the old manifest. The same conversation may have been
+// migrated again by the time the queue runs.
+func (row *PlaygroundConversation) retireSegmentsOnRollback(tx *gorm.DB, storage string) error {
+	if row.Storage != StorageObject || storage != StorageDatabase {
+		return nil
+	}
+	segments, err := row.segments()
+	if err != nil {
+		return err
+	}
+	keys := make([]string, 0, len(segments))
+	for _, segment := range segments {
+		keys = append(keys, segment.ObjectKey(row.UserId, row.Id))
+	}
+	return QueueObjectDeletionsWithTx(tx, time.Now().Unix(), keys...)
 }
 
 // playgroundCommittedColumns stores a document whose messages the client
 // uploaded as segments. A segment the conversation already lists is taken as
 // it is; any other must be in the bucket, freshly uploaded, as described.
 func playgroundCommittedColumns(row *PlaygroundConversation, document []byte, segments []PlaygroundSegment) (map[string]any, []int, error) {
-	if row.Storage != StorageObject {
-		return nil, nil, ErrPlaygroundInvalid
+	settings := operation_setting.GetObjectStorageSetting()
+	if !settings.Enabled || !settings.PlaygroundEnabled || row.Storage != StorageObject {
+		return nil, nil, ErrPlaygroundStorageDisabled
 	}
-	store := objectstore.Current()
+	store := objectstore.PlaygroundStore()
 	if store == nil {
 		return nil, nil, ErrPlaygroundStorageUnavailable
 	}
@@ -363,7 +384,7 @@ func readPlaygroundSegment(ctx context.Context, store *objectstore.Store, key st
 // objectDocument assembles the document of a conversation kept in the
 // bucket. The segments download a few at a time.
 func (row *PlaygroundConversation) objectDocument() (json.RawMessage, error) {
-	store := objectstore.Current()
+	store := objectstore.ReadStore()
 	if store == nil {
 		return nil, ErrPlaygroundStorageUnavailable
 	}

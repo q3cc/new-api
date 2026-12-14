@@ -84,7 +84,7 @@ type PlaygroundConversation struct {
 	ArchivedAt      int64    `json:"archived_at" gorm:"not null;default:0;index:idx_playground_archive,priority:1"`
 	ArchivedContent LongBlob `json:"-"`
 	// Storage is "s3" once the messages live in the bucket as Segments; Content
-	// then holds the rest of the document. A conversation never moves back.
+	// then holds the rest of the document. A full save can move it back to DB.
 	Storage  string   `json:"storage" gorm:"type:varchar(16);not null;default:'db'"`
 	Segments LongText `json:"-"`
 }
@@ -307,7 +307,7 @@ func ListPlaygroundConversations(userId int, keyword string, page *common.PageIn
 	}
 	// Out-of-range paging falls back to the first page of a bounded size.
 	size := max(1, min(page.GetPageSize(), 100))
-	err := query.Select("id", "title", "revision", "create_time", "update_time", "content_bytes", "archived_at").Order("update_time DESC, id DESC").Offset(max(page.GetPage()-1, 0) * size).Limit(size).Find(&rows).Error
+	err := query.Select("id", "title", "revision", "create_time", "update_time", "content_bytes", "archived_at", "storage").Order("update_time DESC, id DESC").Offset(max(page.GetPage()-1, 0) * size).Limit(size).Find(&rows).Error
 	return rows, count, err
 }
 
@@ -432,6 +432,9 @@ func SavePlaygroundConversation(userId int, id int64, write PlaygroundWrite) (*P
 			return result.Error
 		}
 		updated = true
+		if err := current.retireSegmentsOnRollback(tx, columns["storage"].(string)); err != nil {
+			return err
+		}
 		return consumeObjectUploads(tx, uploadIDs)
 	})
 	if errors.Is(err, ErrObjectUploadMissing) {
@@ -564,6 +567,9 @@ func PatchPlaygroundConversation(userId int, id int64, patch PlaygroundPatch) (*
 		}
 		if result.RowsAffected != 1 {
 			return ErrPlaygroundConflict
+		}
+		if err := current.retireSegmentsOnRollback(tx, columns["storage"].(string)); err != nil {
+			return err
 		}
 		current.Title, current.Content, current.Revision, current.LastOperation, current.LastHash, current.UpdateTime = write.Title, LongText(merged), current.Revision+1, write.OperationId, hash, now
 		current.ContentBytes, current.ArchivedAt, current.ArchivedContent, current.Storage = int64(len(merged)), 0, nil, columns["storage"].(string)

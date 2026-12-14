@@ -242,21 +242,42 @@ func TestPlaygroundRetryAcrossStorageFormats(t *testing.T) {
 
 func TestPlaygroundReadAfterDisable(t *testing.T) {
 	runClientDeviceDialects(t, func(t *testing.T, env *clientDeviceTestEnv) {
-		useFakeBucket(t)
+		bucket := useFakeBucket(t)
 		path := "/api/playground/conversations"
 		doc := playgroundTestDocument(playgroundTestMessage("m1", "keep"))
 		status, resp := env.do(t, http.MethodPost, path, env.userJWT, map[string]any{"operation_id": "create-operation-before-disable", "title": "Notes", "document": doc})
 		require.Equal(t, http.StatusOK, status, resp)
 		path += fmt.Sprintf("/%d", int64(resp["data"].(map[string]any)["id"].(float64)))
 		cfg := operation_setting.GetObjectStorageSetting()
+		cfg.PlaygroundEnabled = false
+		// A tab that was already open must fall back to a complete save, even
+		// for a commit of an empty manifest which needs no upload intent.
+		status, resp = env.do(t, http.MethodPut, path, env.userJWT, map[string]any{"operation_id": "save-disabled-00001", "revision": 1, "title": "Notes", "document": playgroundTestDocument(), "segments": []any{}})
+		require.Equal(t, http.StatusConflict, status, resp)
+		assert.Equal(t, "OBJECT_STORAGE_DISABLED", resp["code"])
+		cfg.PlaygroundEnabled = true
 		cfg.Enabled = false
+		status, resp = env.do(t, http.MethodGet, path+"?segments=1", env.userJWT, nil)
+		require.Equal(t, http.StatusOK, status, resp)
+		segments := resp["data"].(map[string]any)["segments"].([]any)
+		hash := segments[0].(map[string]any)["hash"].(string)
+		status, resp = env.do(t, http.MethodPost, path+"/segments/sign", env.userJWT, map[string]any{"hashes": []string{hash}})
+		require.Equal(t, http.StatusOK, status, resp)
+		status, resp = env.do(t, http.MethodPost, path+"/segments/intent", env.userJWT, map[string]any{"segments": segments})
+		require.Equal(t, http.StatusConflict, status, resp)
+		assert.Equal(t, "OBJECT_STORAGE_DISABLED", resp["code"])
 		status, resp = env.do(t, http.MethodGet, path, env.userJWT, nil)
 		require.Equal(t, http.StatusOK, status, resp)
 		assert.Equal(t, []string{"m1"}, playgroundTestMessages(t, resp["data"].(map[string]any)))
 		status, resp = env.do(t, http.MethodPatch, path, env.userJWT, map[string]any{"operation_id": "edit-operation-after-disable", "revision": 1, "patch": map[string]any{"draft": "edit"}})
 		require.Equal(t, http.StatusOK, status, resp)
 		assert.Equal(t, "db", resp["data"].(map[string]any)["storage"])
+		require.NoError(t, service.MoveContentToObjects(t.Context(), time.Now().Add(time.Minute)))
+		assert.Len(t, bucket.keys(), 1)
 		cfg.Enabled = true
+		require.NoError(t, service.MoveContentToObjects(t.Context(), time.Now().Add(time.Minute)))
+		require.NoError(t, service.RunObjectDeletions(t.Context(), objectstore.Current(), time.Now()))
+		assert.Len(t, bucket.keys(), 1)
 		status, resp = env.do(t, http.MethodGet, path, env.userJWT, nil)
 		require.Equal(t, http.StatusOK, status, resp)
 		assert.Equal(t, []string{"m1"}, playgroundTestMessages(t, resp["data"].(map[string]any)))

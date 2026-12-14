@@ -115,7 +115,7 @@ func FetchChatSyncSessions(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	store := objectstore.Current()
+	store := objectstore.ReadStore()
 	var charges []objectstore.ObjectCharge
 	for _, session := range sessions {
 		if session.Storage == model.StorageObject {
