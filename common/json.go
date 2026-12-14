@@ -95,6 +95,18 @@ func Marshal(v any) ([]byte, error) {
 	return kitutil.Marshal(v)
 }
 
+// MarshalRawText encodes v without turning <, > and & into \u escapes, so raw
+// JSON a client sent keeps the bytes the client hashed.
+func MarshalRawText(v any) ([]byte, error) {
+	var buffer bytes.Buffer
+	encoder := json.NewEncoder(&buffer)
+	encoder.SetEscapeHTML(false)
+	if err := encoder.Encode(v); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(buffer.Bytes(), []byte("\n")), nil
+}
+
 func IndentJson(data []byte) ([]byte, error) {
 	var buffer bytes.Buffer
 	if err := json.Indent(&buffer, data, "", "  "); err != nil {

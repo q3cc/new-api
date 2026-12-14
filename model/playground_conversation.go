@@ -452,35 +452,14 @@ func SavePlaygroundConversation(userId int, id int64, write PlaygroundWrite) (*P
 	if write.Segments != nil {
 		columns, uploadIDs, err = playgroundCommittedColumns(&current, write.Document, write.Segments)
 	} else {
-		columns, err = playgroundStoredColumns(&current, write.Document)
+		columns, uploadIDs, err = playgroundStoredColumns(&current, write.Document)
 	}
 	if err != nil {
 		return nil, err
 	}
 	now := time.Now().UnixMilli()
 	columns["title"], columns["revision"], columns["last_operation"], columns["last_hash"], columns["update_time"] = write.Title, write.Revision+1, write.OperationId, hash, now
-	var updated bool
-	update := func(tx *gorm.DB) error {
-		result := tx.Model(&PlaygroundConversation{}).Where("user_id = ? AND id = ? AND revision = ? AND last_operation <> ?", userId, id, write.Revision, write.OperationId).Updates(columns)
-		if result.Error != nil || result.RowsAffected != 1 {
-			return result.Error
-		}
-		updated = true
-		if err := current.retireSegmentsOnRollback(tx, columns["storage"].(string)); err != nil {
-			return err
-		}
-		return consumeObjectUploads(tx, uploadIDs)
-	}
-	// Only multi-table writes need an outer transaction. Ordinary saves
-	// keep the single-statement compare-and-swap commit boundary.
-	if len(uploadIDs) > 0 || (current.Storage == StorageObject && columns["storage"] == StorageDatabase) {
-		err = playgroundDB().Transaction(update)
-	} else {
-		err = update(playgroundDB())
-	}
-	if errors.Is(err, ErrObjectUploadMissing) {
-		return nil, ErrPlaygroundSegmentMissing
-	}
+	updated, err := current.commit(columns, uploadIDs)
 	if err != nil {
 		return nil, err
 	}
@@ -496,6 +475,36 @@ func SavePlaygroundConversation(userId int, id int64, write PlaygroundWrite) (*P
 		return &PlaygroundConversationDetail{PlaygroundConversation: row, Document: write.Document}, nil
 	}
 	return playgroundUnchangedSave(userId, id, write, hash)
+}
+
+// commit writes columns if row is still at the revision it was read at, and
+// with them consumes the uploads they reference and retires the segments they
+// replace. It reports false when another write came first.
+func (row *PlaygroundConversation) commit(columns map[string]any, uploadIDs []int) (bool, error) {
+	updated := false
+	update := func(tx *gorm.DB) error {
+		result := tx.Model(&PlaygroundConversation{}).Where("id = ? AND revision = ?", row.Id, row.Revision).Updates(columns)
+		if result.Error != nil || result.RowsAffected != 1 {
+			return result.Error
+		}
+		updated = true
+		if err := row.retireSegmentsOnRollback(tx, columns["storage"].(string)); err != nil {
+			return err
+		}
+		return consumeObjectUploads(tx, uploadIDs)
+	}
+	// Only multi-table writes need an outer transaction. Ordinary saves
+	// keep the single-statement compare-and-swap commit boundary.
+	var err error
+	if len(uploadIDs) > 0 || (row.Storage == StorageObject && columns["storage"] == StorageDatabase) {
+		err = playgroundDB().Transaction(update)
+	} else {
+		err = update(playgroundDB())
+	}
+	if errors.Is(err, ErrObjectUploadMissing) {
+		return false, ErrPlaygroundSegmentMissing
+	}
+	return updated && err == nil, err
 }
 
 // playgroundUnchangedSave answers a save that changed nothing: the same
@@ -584,94 +593,99 @@ func PatchPlaygroundConversation(userId int, id int64, patch PlaygroundPatch) (*
 			return nil, ErrPlaygroundInvalid
 		}
 	}
-	var saved *PlaygroundConversationDetail
-	err := playgroundDB().Transaction(func(tx *gorm.DB) error {
-		var current PlaygroundConversation
-		if err := lockForUpdate(tx).Where("user_id = ? AND id = ?", userId, id).First(&current).Error; err != nil {
-			return err
-		}
-		document, err := current.document()
-		if err != nil {
-			return err
-		}
-		replay := current.LastOperation == patch.OperationId
-		if (replay && current.Revision != patch.Revision+1) || (!replay && current.Revision != patch.Revision) {
-			return ErrPlaygroundConflict
-		}
-		fields := map[string]json.RawMessage{}
-		if err := common.Unmarshal(document, &fields); err != nil {
-			return ErrPlaygroundInvalid
-		}
-		for key, value := range patch.Patch {
-			if bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
-				delete(fields, key)
-			} else {
-				fields[key] = value
-			}
-		}
-		if patch.Messages != nil {
-			var messages []json.RawMessage
-			if err := common.Unmarshal(fields["messages"], &messages); err != nil || patch.Messages.Keep > len(messages) {
-				return ErrPlaygroundInvalid
-			}
-			combined, err := common.Marshal(append(messages[:patch.Messages.Keep:patch.Messages.Keep], patch.Messages.Append...))
-			if err != nil {
-				return ErrPlaygroundInvalid
-			}
-			fields["messages"] = combined
-		}
-		merged, err := common.Marshal(fields)
-		if err != nil {
-			return ErrPlaygroundInvalid
-		}
-		write := PlaygroundWrite{OperationId: patch.OperationId, Revision: patch.Revision, Title: current.Title, Document: merged}
-		if patch.Title != nil {
-			write.Title = *patch.Title
-		}
-		if err := write.Validate(); err != nil {
-			return err
-		}
-		hash, err := playgroundSaveHash(write, nil)
-		if err != nil {
-			return err
-		}
-		if replay {
-			// Reapplying a keep/append patch to its own result is idempotent.
-			previous, err := playgroundSaveHash(PlaygroundWrite{Title: current.Title, Document: document}, nil)
-			if err != nil {
-				return err
-			}
-			if hash != previous {
-				return ErrPlaygroundConflict
-			}
-			saved = &PlaygroundConversationDetail{PlaygroundConversation: current, Document: document}
-			return nil
-		}
-		now := time.Now().UnixMilli()
-		columns, err := playgroundStoredColumns(&current, merged)
-		if err != nil {
-			return err
-		}
-		columns["title"], columns["revision"], columns["last_operation"], columns["last_hash"], columns["update_time"] = write.Title, current.Revision+1, write.OperationId, hash, now
-		result := tx.Model(&PlaygroundConversation{}).Where("id = ? AND revision = ?", current.Id, current.Revision).Updates(columns)
-		if result.Error != nil {
-			return result.Error
-		}
-		if result.RowsAffected != 1 {
-			return ErrPlaygroundConflict
-		}
-		if err := current.retireSegmentsOnRollback(tx, columns["storage"].(string)); err != nil {
-			return err
-		}
-		current.Title, current.Content, current.Revision, current.LastOperation, current.LastHash, current.UpdateTime = write.Title, LongText(merged), current.Revision+1, write.OperationId, hash, now
-		current.ContentBytes, current.ArchivedAt, current.ArchivedContent, current.Storage = int64(len(merged)), 0, nil, columns["storage"].(string)
-		saved = &PlaygroundConversationDetail{PlaygroundConversation: current, Document: merged}
-		return nil
-	})
+	saved, err := applyPlaygroundPatch(userId, id, patch)
+	if errors.Is(err, ErrPlaygroundConflict) {
+		// Another attempt of this operation may have landed meanwhile; a
+		// second look then answers it as a replay.
+		return applyPlaygroundPatch(userId, id, patch)
+	}
+	return saved, err
+}
+
+// applyPlaygroundPatch merges a patch into the conversation as read and
+// commits it at that revision. No row is locked during the bucket calls.
+func applyPlaygroundPatch(userId int, id int64, patch PlaygroundPatch) (*PlaygroundConversationDetail, error) {
+	var current PlaygroundConversation
+	if err := playgroundDB().Where("user_id = ? AND id = ?", userId, id).First(&current).Error; err != nil {
+		return nil, err
+	}
+	replay := current.LastOperation == patch.OperationId
+	if (replay && current.Revision != patch.Revision+1) || (!replay && current.Revision != patch.Revision) {
+		return nil, ErrPlaygroundConflict
+	}
+	document, err := current.document()
 	if err != nil {
 		return nil, err
 	}
-	return saved, nil
+	fields := map[string]json.RawMessage{}
+	if err := common.Unmarshal(document, &fields); err != nil {
+		return nil, ErrPlaygroundInvalid
+	}
+	// Encoded like the merged document below, so a replay compares equal.
+	before, err := common.MarshalRawText(fields)
+	if err != nil {
+		return nil, ErrPlaygroundInvalid
+	}
+	for key, value := range patch.Patch {
+		if bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
+			delete(fields, key)
+		} else {
+			fields[key] = value
+		}
+	}
+	if patch.Messages != nil {
+		var messages []json.RawMessage
+		if err := common.Unmarshal(fields["messages"], &messages); err != nil || patch.Messages.Keep > len(messages) {
+			return nil, ErrPlaygroundInvalid
+		}
+		combined, err := common.MarshalRawText(append(messages[:patch.Messages.Keep:patch.Messages.Keep], patch.Messages.Append...))
+		if err != nil {
+			return nil, ErrPlaygroundInvalid
+		}
+		fields["messages"] = combined
+	}
+	merged, err := common.MarshalRawText(fields)
+	if err != nil {
+		return nil, ErrPlaygroundInvalid
+	}
+	write := PlaygroundWrite{OperationId: patch.OperationId, Revision: patch.Revision, Title: current.Title, Document: merged}
+	if patch.Title != nil {
+		write.Title = *patch.Title
+	}
+	if err := write.Validate(); err != nil {
+		return nil, err
+	}
+	hash, err := playgroundSaveHash(write, nil)
+	if err != nil {
+		return nil, err
+	}
+	if replay {
+		// Reapplying a keep/append patch to its own result is idempotent.
+		previous, err := playgroundSaveHash(PlaygroundWrite{Title: current.Title, Document: before}, nil)
+		if err != nil {
+			return nil, err
+		}
+		if hash != previous {
+			return nil, ErrPlaygroundConflict
+		}
+		return &PlaygroundConversationDetail{PlaygroundConversation: current, Document: document}, nil
+	}
+	columns, uploadIDs, err := playgroundStoredColumns(&current, merged)
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now().UnixMilli()
+	columns["title"], columns["revision"], columns["last_operation"], columns["last_hash"], columns["update_time"] = write.Title, current.Revision+1, write.OperationId, hash, now
+	updated, err := current.commit(columns, uploadIDs)
+	if err != nil {
+		return nil, err
+	}
+	if !updated {
+		return nil, ErrPlaygroundConflict
+	}
+	current.Title, current.Content, current.Revision, current.LastOperation, current.LastHash, current.UpdateTime = write.Title, LongText(merged), current.Revision+1, write.OperationId, hash, now
+	current.ContentBytes, current.ArchivedAt, current.ArchivedContent, current.Storage = int64(len(merged)), 0, nil, columns["storage"].(string)
+	return &PlaygroundConversationDetail{PlaygroundConversation: current, Document: merged}, nil
 }
 
 // DeletePlaygroundConversation keeps only the identifiers of a conversation
@@ -687,7 +701,9 @@ func DeletePlaygroundConversation(userId int, id int64) error {
 		if err := tx.Model(&PlaygroundConversation{}).Where("id = ?", row.Id).Updates(columns).Error; err != nil {
 			return err
 		}
-		if row.Storage != StorageObject {
+		// A conversation moved back to the database after a rollback may
+		// still have earlier segments in the bucket.
+		if row.Storage != StorageObject && objectstore.ReadStore() == nil {
 			return nil
 		}
 		return QueueObjectDeletionsWithTx(tx, time.Now().Unix(), PlaygroundConversationPrefix(userId, id))

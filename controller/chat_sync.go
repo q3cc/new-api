@@ -4,8 +4,6 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"io"
 	"net/http"
@@ -319,9 +317,6 @@ func UploadChatSyncSessions(c *gin.Context) {
 			var err error
 			object, err = verifyChatSyncUpload(c.Request.Context(), store, identity.UserID, write)
 			switch {
-			case errors.Is(err, objectstore.ErrTooLarge):
-				results = append(results, model.ChatSyncResult{SessionId: write.SessionId, Status: chatSyncTooLarge})
-				continue
 			case errors.Is(err, model.ErrObjectUploadMissing), errors.Is(err, objectstore.ErrNotFound):
 				results = append(results, model.ChatSyncResult{SessionId: write.SessionId, Status: chatSyncMissing})
 				continue
@@ -445,9 +440,14 @@ func chargeObjectTransfer(c *gin.Context, userID int, direction objectstore.Dire
 	return true
 }
 
-// HEAD describes the gzip object only. Validate the actual byte count and
-// content hash in a single bounded read before publishing its metadata.
+// verifyChatSyncUpload finds the object a client uploaded and checks its size
+// and checksum by HEAD. The content is not read back: bucket downloads are
+// billed, and only its owner ever reads it. A client that does not state the
+// original size sends the content itself, where the server can measure it.
 func verifyChatSyncUpload(ctx context.Context, store *objectstore.Store, userID int, write model.ChatSyncWrite) (*model.ChatSyncObject, error) {
+	if write.OriginalSize <= 0 {
+		return nil, model.ErrObjectUploadMissing
+	}
 	logical := objectstore.SyncSessionKey(userID, write.SessionId, write.ObjectSha256)
 	keys, err := model.GetChatSyncSessionKeys(userID, []string{write.SessionId})
 	if err != nil {
@@ -461,25 +461,11 @@ func verifyChatSyncUpload(ctx context.Context, store *objectstore.Store, userID 
 		}
 		object.Key, object.UploadID = pending.ObjectKey, pending.Id
 	}
-	data, err := store.Get(ctx, object.Key, chatSyncObjectLimit)
+	info, err := store.Head(ctx, object.Key)
 	if err != nil {
 		return nil, err
 	}
-	sum := sha256.Sum256(data)
-	if int64(len(data)) != write.ObjectSize || hex.EncodeToString(sum[:]) != write.ObjectSha256 {
-		return nil, model.ErrObjectUploadMissing
-	}
-	reader, err := gzip.NewReader(bytes.NewReader(data))
-	if err != nil {
-		return nil, model.ErrObjectUploadMissing
-	}
-	defer reader.Close()
-	digest := sha256.New()
-	size, err := io.Copy(digest, io.LimitReader(reader, operation_setting.ChatSyncMaxSessionBytes+1))
-	if size > operation_setting.ChatSyncMaxSessionBytes {
-		return nil, objectstore.ErrTooLarge
-	}
-	if err != nil || size == 0 || (write.OriginalSize != 0 && write.OriginalSize != size) || hex.EncodeToString(digest.Sum(nil)) != write.ContentHash {
+	if info.Size != write.ObjectSize || (info.ChecksumSHA256 != "" && info.ChecksumSHA256 != write.ObjectSha256) {
 		return nil, model.ErrObjectUploadMissing
 	}
 	return object, nil

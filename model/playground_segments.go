@@ -201,23 +201,27 @@ func playgroundObjectContext() (context.Context, context.CancelFunc) {
 }
 
 // playgroundObjectColumns stores document in the bucket: segments not in
-// current are uploaded, and the columns describe the result.
-func playgroundObjectColumns(store *objectstore.Store, userId int, conversationId int64, document []byte, current []PlaygroundSegment) (map[string]any, error) {
+// current are uploaded, and the columns describe the result. Every upload is
+// recorded before it starts; the caller consumes the returned records in the
+// transaction that writes the columns, and the cleanup removes the objects of
+// a write that never got that far.
+func playgroundObjectColumns(store *objectstore.Store, userId int, conversationId int64, document []byte, current []PlaygroundSegment) (map[string]any, []int, error) {
 	fields, messages, err := splitPlaygroundDocument(document)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	rest, err := common.Marshal(fields)
 	if err != nil {
-		return nil, ErrPlaygroundInvalid
+		return nil, nil, ErrPlaygroundInvalid
 	}
 	known := make(map[string]PlaygroundSegment, len(current))
 	for _, segment := range current {
 		known[segment.Hash] = segment
 	}
-	ctx, cancel := playgroundObjectContext()
-	defer cancel()
 	segments := []PlaygroundSegment{}
+	var uploads []ObjectUpload
+	var bodies [][]byte
+	now := time.Now()
 	for _, raw := range splitPlaygroundMessages(messages, nil) {
 		hash := sha256.Sum256(raw)
 		if segment, ok := known[hex.EncodeToString(hash[:])]; ok {
@@ -226,17 +230,41 @@ func playgroundObjectColumns(store *objectstore.Store, userId int, conversationI
 		}
 		segment, packed, err := packPlaygroundSegment(raw)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		segment.Generation = common.GetUUID()
-		if err := store.Put(ctx, segment.ObjectKey(userId, conversationId), packed, segment.Sha256, "application/json", "gzip"); err != nil {
-			common.SysLog(common.LogText("playground segment upload failed: %v", err))
-			return nil, ErrPlaygroundStorageUnavailable
-		}
+		uploads = append(uploads, ObjectUpload{
+			UserId: userId, Purpose: ObjectUploadPlaygroundSegment, ObjectKey: segment.ObjectKey(userId, conversationId),
+			Size: segment.Size, Sha256: segment.Sha256,
+			ExpiresAt: now.Add(PlaygroundSegmentFreshness).Unix(), CreatedAt: now.Unix(),
+		})
+		bodies = append(bodies, packed)
 		known[segment.Hash] = segment
 		segments = append(segments, segment)
 	}
-	return playgroundSegmentColumns(rest, segments, int64(len(document)))
+	uploadIDs := make([]int, len(uploads))
+	err = DB.Transaction(func(tx *gorm.DB) error {
+		for i := range uploads {
+			if err := tx.Create(&uploads[i]).Error; err != nil {
+				return err
+			}
+			uploadIDs[i] = uploads[i].Id
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	ctx, cancel := playgroundObjectContext()
+	defer cancel()
+	for i, upload := range uploads {
+		if err := store.Put(ctx, upload.ObjectKey, bodies[i], upload.Sha256, "application/json", "gzip"); err != nil {
+			common.SysLog(common.LogText("playground segment upload failed: %v", err))
+			return nil, nil, ErrPlaygroundStorageUnavailable
+		}
+	}
+	columns, err := playgroundSegmentColumns(rest, segments, int64(len(document)))
+	return columns, uploadIDs, err
 }
 
 func playgroundSegmentColumns(rest []byte, segments []PlaygroundSegment, documentBytes int64) (map[string]any, error) {
@@ -256,21 +284,21 @@ func playgroundSegmentColumns(rest []byte, segments []PlaygroundSegment, documen
 
 // A complete save after rollback moves the row back to the database.
 // Missing configuration while writes are enabled is an outage, not a rollback.
-func playgroundStoredColumns(row *PlaygroundConversation, document []byte) (map[string]any, error) {
+func playgroundStoredColumns(row *PlaygroundConversation, document []byte) (map[string]any, []int, error) {
 	settings := operation_setting.GetObjectStorageSetting()
 	if !settings.Enabled || !settings.PlaygroundEnabled || row.Id == 0 {
-		return playgroundPlainColumns(document), nil
+		return playgroundPlainColumns(document), nil, nil
 	}
 	store := objectstore.PlaygroundStore()
 	if store == nil {
 		if row.Storage == StorageObject {
-			return nil, ErrPlaygroundStorageUnavailable
+			return nil, nil, ErrPlaygroundStorageUnavailable
 		}
-		return playgroundPlainColumns(document), nil
+		return playgroundPlainColumns(document), nil, nil
 	}
 	current, err := row.segments()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	return playgroundObjectColumns(store, row.UserId, row.Id, document, current)
 }
@@ -426,12 +454,12 @@ func (row *PlaygroundConversation) objectDocument() (json.RawMessage, error) {
 		}
 		messages = append(messages, part...)
 	}
-	list, err := common.Marshal(messages)
+	list, err := common.MarshalRawText(messages)
 	if err != nil {
 		return nil, err
 	}
 	fields["messages"] = list
-	return common.Marshal(fields)
+	return common.MarshalRawText(fields)
 }
 
 // manifestDocument is the document of a conversation kept in the bucket with
@@ -460,8 +488,8 @@ func GetPlaygroundSegments(userId int, id int64) ([]PlaygroundSegment, error) {
 
 // MovePlaygroundConversationToObjects stores the document of a conversation
 // kept in the database in the bucket instead. Revision and times stay: the
-// content is unchanged. A concurrent write wins; the segments it left behind
-// go with the bucket sweep.
+// content is unchanged. A concurrent write wins; the segments of a move that
+// failed or lost go with their expired upload records.
 func MovePlaygroundConversationToObjects(store *objectstore.Store, id int64) (bool, error) {
 	var row PlaygroundConversation
 	err := playgroundDB().Where("id = ? AND storage = ?", id, StorageDatabase).First(&row).Error
@@ -475,14 +503,22 @@ func MovePlaygroundConversationToObjects(store *objectstore.Store, id int64) (bo
 	if err != nil {
 		return false, err
 	}
-	columns, err := playgroundObjectColumns(store, row.UserId, row.Id, document, nil)
+	columns, uploadIDs, err := playgroundObjectColumns(store, row.UserId, row.Id, document, nil)
 	if err != nil {
 		return false, err
 	}
-	result := playgroundDB().Model(&PlaygroundConversation{}).
-		Where("id = ? AND revision = ? AND storage = ? AND archived_at = ?", row.Id, row.Revision, StorageDatabase, row.ArchivedAt).
-		Updates(columns)
-	return result.RowsAffected == 1, result.Error
+	moved := false
+	err = playgroundDB().Transaction(func(tx *gorm.DB) error {
+		result := tx.Model(&PlaygroundConversation{}).
+			Where("id = ? AND revision = ? AND storage = ? AND archived_at = ?", row.Id, row.Revision, StorageDatabase, row.ArchivedAt).
+			Updates(columns)
+		if result.Error != nil || result.RowsAffected != 1 {
+			return result.Error
+		}
+		moved = true
+		return consumeObjectUploads(tx, uploadIDs)
+	})
+	return moved && err == nil, err
 }
 
 // PlaygroundConversationsInDatabase lists up to limit conversations, after

@@ -183,9 +183,10 @@ func ObjectKeyReferenced(key string) (bool, error) {
 }
 
 // userObjectPrefixWithTx queues the removal of everything a deleted user kept
-// in the bucket, when the bucket is or was in use.
-func userObjectPrefixWithTx(tx *gorm.DB, userID int, storageEnabled bool, now int64) error {
-	if !storageEnabled {
+// in the bucket. A configured bucket counts even while storage is off: rows
+// moved back to the database no longer show what they left there.
+func userObjectPrefixWithTx(tx *gorm.DB, userID int, now int64) error {
+	if objectstore.ReadStore() == nil {
 		var count int64
 		if err := tx.Model(&ChatSyncSession{}).Where("user_id = ? AND storage = ?", userID, StorageObject).Count(&count).Error; err != nil {
 			return err

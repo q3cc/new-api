@@ -1044,7 +1044,7 @@ func (user *User) HardDelete() (int64, error) {
 		}
 		// Chats the user synced from a client or kept in the playground leave
 		// with the account, and so does whatever of them the bucket holds.
-		if err := userObjectPrefixWithTx(tx, user.Id, operation_setting.GetObjectStorageSetting().Enabled, common.GetTimestamp()); err != nil {
+		if err := userObjectPrefixWithTx(tx, user.Id, common.GetTimestamp()); err != nil {
 			return err
 		}
 		for _, chats := range []any{&ChatSyncSession{}, &PlaygroundConversation{}, &PlaygroundImport{}, &PlaygroundUploadChunk{}, &PlaygroundPreference{}} {

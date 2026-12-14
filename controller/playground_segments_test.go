@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -337,5 +338,104 @@ func TestPlaygroundSweepKeepsOnlyCurrentGeneration(t *testing.T) {
 		status, body = env.do(t, http.MethodGet, path, env.userJWT, nil)
 		require.Equal(t, http.StatusOK, status, body)
 		assert.Equal(t, []string{"m1"}, playgroundTestMessages(t, body["data"].(map[string]any)))
+	})
+}
+
+func TestPlaygroundFailedMoveLeavesNothingBehind(t *testing.T) {
+	runClientDeviceDialects(t, func(t *testing.T, env *clientDeviceTestEnv) {
+		bucket := useFakeBucket(t)
+		settings := operation_setting.GetObjectStorageSetting()
+		settings.PlaygroundEnabled = false
+		large := strings.Repeat("x", 200*1024)
+		status, body := env.do(t, http.MethodPost, "/api/playground/conversations", env.userJWT, map[string]any{
+			"operation_id": "create-before-move", "title": "Old",
+			"document": playgroundTestDocument(playgroundTestMessage("m1", large), playgroundTestMessage("m2", large)),
+		})
+		require.Equal(t, http.StatusOK, status, body)
+		id := int64(body["data"].(map[string]any)["id"].(float64))
+		// The sweep only looks at conversations written in the last days.
+		require.NoError(t, model.DB.Model(&model.PlaygroundConversation{}).Where("id = ?", id).
+			UpdateColumn("update_time", time.Now().Add(-30*24*time.Hour).UnixMilli()).Error)
+		settings.PlaygroundEnabled = true
+		puts := 0
+		bucket.failPut = func() bool { puts++; return puts%2 == 0 }
+		for range 3 {
+			require.Error(t, service.MoveContentToObjects(t.Context(), time.Now().Add(time.Minute)))
+		}
+		bucket.failPut = nil
+		require.NoError(t, service.MoveContentToObjects(t.Context(), time.Now().Add(time.Minute)))
+		require.NoError(t, service.RemoveExpiredObjectUploads(t.Context(), objectstore.Current(), time.Now().Add(2*time.Hour)))
+		segments, err := model.GetPlaygroundSegments(env.userID, id)
+		require.NoError(t, err)
+		assert.Len(t, segments, 2)
+		assert.Len(t, bucket.keys(), 2, "only the listed segments stay")
+	})
+}
+
+func TestPlaygroundDeletionAfterRollbackClearsBucket(t *testing.T) {
+	runClientDeviceDialects(t, func(t *testing.T, env *clientDeviceTestEnv) {
+		require.NoError(t, model.DB.AutoMigrate(&model.ExternalIdentityClaim{}, &model.Token{}))
+		bucket := useFakeBucket(t)
+		settings := operation_setting.GetObjectStorageSetting()
+		// Replaces a segment in the bucket, then saves back to the database.
+		rollBack := func(name string) string {
+			path := "/api/playground/conversations"
+			status, body := env.do(t, http.MethodPost, path, env.userJWT, map[string]any{"operation_id": "create-rollback-" + name, "title": "Notes", "document": playgroundTestDocument(playgroundTestMessage("m1", "first"))})
+			require.Equal(t, http.StatusOK, status, body)
+			path += fmt.Sprintf("/%d", int64(body["data"].(map[string]any)["id"].(float64)))
+			for revision, text := range []string{"second", "third"} {
+				settings.Enabled = revision == 0
+				status, body = env.do(t, http.MethodPut, path, env.userJWT, map[string]any{"operation_id": fmt.Sprintf("save-rollback-%s-%d", name, revision), "revision": revision + 1, "title": "Notes", "document": playgroundTestDocument(playgroundTestMessage("m1", text))})
+				require.Equal(t, http.StatusOK, status, body)
+			}
+			require.Equal(t, "db", body["data"].(map[string]any)["storage"])
+			require.NotEmpty(t, bucket.keys())
+			return path
+		}
+		path := rollBack("conversation")
+		status, body := env.do(t, http.MethodDelete, path, env.userJWT, nil)
+		require.Equal(t, http.StatusOK, status, body)
+		settings.Enabled = true
+		require.NoError(t, service.RunObjectDeletions(t.Context(), objectstore.Current(), time.Now()))
+		assert.Empty(t, bucket.keys(), "deleting the conversation")
+
+		rollBack("account")
+		_, err := (&model.User{Id: env.userID}).HardDelete()
+		require.NoError(t, err)
+		settings.Enabled = true
+		require.NoError(t, service.RunObjectDeletions(t.Context(), objectstore.Current(), time.Now()))
+		assert.Empty(t, bucket.keys(), "deleting the account")
+	})
+}
+
+func TestPlaygroundPatchRetryKeepsMessageBytes(t *testing.T) {
+	runClientDeviceDialects(t, func(t *testing.T, env *clientDeviceTestEnv) {
+		useFakeBucket(t)
+		settings := operation_setting.GetObjectStorageSetting()
+		message := `{"key":"m1","from":"user","status":"complete","versions":[{"id":"v1","content":"a < b && c > d"}]}`
+		document := func(messages string) string {
+			return `{"messages":[` + messages + `],"config":{"model":"gpt-test"},"parameterEnabled":{},"draft":"<b>"}`
+		}
+		for _, enabled := range []bool{false, true} {
+			settings.PlaygroundEnabled = enabled
+			for name, order := range map[string][2]string{"put-patch": {http.MethodPut, http.MethodPatch}, "patch-put": {http.MethodPatch, http.MethodPut}} {
+				operation := fmt.Sprintf("retry-%s-operation-%t", name, enabled)
+				status, body := env.do(t, http.MethodPost, "/api/playground/conversations", env.userJWT, map[string]any{"operation_id": "create-" + operation, "title": "Notes", "document": common.RawMessage(document(""))})
+				require.Equal(t, http.StatusOK, status, body)
+				path := fmt.Sprintf("/api/playground/conversations/%d", int64(body["data"].(map[string]any)["id"].(float64)))
+				requests := map[string]string{
+					http.MethodPut:   fmt.Sprintf(`{"operation_id":%q,"revision":1,"title":"Notes","document":%s}`, operation, document(message)),
+					http.MethodPatch: fmt.Sprintf(`{"operation_id":%q,"revision":1,"patch":{"draft":"<b>"},"messages":{"keep":0,"append":[%s]}}`, operation, message),
+				}
+				for _, method := range order {
+					// Sent as written: the test client would escape < and >.
+					request := httptest.NewRequest(method, path, strings.NewReader(requests[method]))
+					request.Header.Set("Authorization", "Bearer "+env.userJWT)
+					recorder := httptest.NewRecorder()
+					env.router.ServeHTTP(recorder, request)
+					assert.Equal(t, http.StatusOK, recorder.Code, "%s %s: %s", operation, method, recorder.Body.String())
+				}
+			}
+		}
 	})
 }

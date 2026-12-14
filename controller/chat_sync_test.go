@@ -163,6 +163,9 @@ type fakeBucket struct {
 	mu       sync.Mutex
 	objects  map[string][]byte
 	modified map[string]time.Time
+	// downloads counts object reads; failPut refuses a write it returns true for.
+	downloads int
+	failPut   func() bool
 }
 
 func (b *fakeBucket) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -194,6 +197,8 @@ func (b *fakeBucket) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		listing.WriteString("</ListVersionsResult>")
 		_, _ = w.Write([]byte(listing.String()))
+	case r.Method == http.MethodPut && b.failPut != nil && b.failPut():
+		w.WriteHeader(http.StatusForbidden)
 	case r.Method == http.MethodPut:
 		body, _ := io.ReadAll(r.Body)
 		sum := sha256.Sum256(body)
@@ -213,6 +218,7 @@ func (b *fakeBucket) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 		w.Header().Set("Last-Modified", b.modified[key].UTC().Format(http.TimeFormat))
 		if r.Method == http.MethodGet {
+			b.downloads++
 			_, _ = w.Write(data)
 		}
 	default:
@@ -304,7 +310,7 @@ func TestChatSyncObjectStorage(t *testing.T) {
 		commit := func(id, content, objectSha string, size int, baseHash string) map[string]any {
 			return env.upload(t, env.userJWT, "Laptop", map[string]any{
 				"session_id": id, "name": "Chat " + id, "message_count": 2, "base_hash": baseHash,
-				"content_hash": chatSyncHash(content), "object_sha256": objectSha, "object_size": size,
+				"content_hash": chatSyncHash(content), "object_sha256": objectSha, "object_size": size, "original_size": len(content),
 			})[id]
 		}
 
@@ -441,14 +447,18 @@ func TestChatSyncDirectUncompressedLimit(t *testing.T) {
 		useFakeBucket(t)
 		content := "{\"messages\":[\"" + strings.Repeat("x", operation_setting.ChatSyncMaxSessionBytes) + "\"]}"
 		data, sha := gzipText(t, content)
+		// This client does not say how large the content is uncompressed, so it
+		// has to send the content, which the server can measure.
 		write := map[string]any{"session_id": "big", "object_sha256": sha, "object_size": len(data), "content_hash": chatSyncHash(content)}
 		status, body := env.do(t, http.MethodPost, "/api/user/chat-sessions/intent", env.userJWT, map[string]any{"sessions": []any{write}})
 		require.Equal(t, http.StatusOK, status)
 		item := body["data"].(map[string]any)["sessions"].([]any)[0].(map[string]any)
 		code, _ := sendSigned(t, item["upload"].(map[string]any), data)
 		require.Equal(t, http.StatusOK, code)
-		result := env.upload(t, env.userJWT, "Phone", write)["big"]["status"]
-		require.Equal(t, chatSyncTooLarge, result)
+		require.Equal(t, chatSyncMissing, env.upload(t, env.userJWT, "Phone", write)["big"]["status"])
+		require.Equal(t, chatSyncTooLarge, env.upload(t, env.userJWT, "Phone", chatSession("big", content, ""))["big"]["status"])
+		write["original_size"] = len(content)
+		require.Equal(t, chatSyncTooLarge, env.upload(t, env.userJWT, "Phone", write)["big"]["status"])
 		rows, err := model.GetChatSyncSessions(env.userID, []string{"big"})
 		require.NoError(t, err)
 		assert.Empty(t, rows)
@@ -487,7 +497,7 @@ func TestChatSyncExpiredIntentCannotReplaceNewUpload(t *testing.T) {
 	runClientDeviceDialects(t, func(t *testing.T, env *clientDeviceTestEnv) {
 		bucket := useFakeBucket(t)
 		data, sha := gzipText(t, "same")
-		session := map[string]any{"session_id": "retry", "object_sha256": sha, "object_size": len(data), "content_hash": chatSyncHash("same")}
+		session := map[string]any{"session_id": "retry", "object_sha256": sha, "object_size": len(data), "content_hash": chatSyncHash("same"), "original_size": 4}
 		upload := func() string {
 			status, body := env.do(t, http.MethodPost, "/api/user/chat-sessions/intent", env.userJWT, map[string]any{"sessions": []any{session}})
 			require.Equal(t, http.StatusOK, status, body)
@@ -514,9 +524,9 @@ func TestChatSyncExpiredIntentCannotReplaceNewUpload(t *testing.T) {
 	})
 }
 
-func TestChatSyncDirectSizeAndContent(t *testing.T) {
+func TestChatSyncDirectCommitChecksObjectWithoutDownload(t *testing.T) {
 	runClientDeviceDialects(t, func(t *testing.T, env *clientDeviceTestEnv) {
-		useFakeBucket(t)
+		bucket := useFakeBucket(t)
 		content := strings.Repeat("é", operation_setting.ChatSyncMaxSessionBytes/2)
 		data, sha := gzipText(t, content)
 		write := map[string]any{"session_id": "boundary", "object_sha256": sha, "object_size": len(data), "content_hash": chatSyncHash(content), "original_size": len(content) + 1}
@@ -532,13 +542,12 @@ func TestChatSyncDirectSizeAndContent(t *testing.T) {
 		require.Equal(t, http.StatusOK, code)
 		write["generation"] = signed["generation"]
 		commit := func() any { return env.upload(t, env.userJWT, "Phone", write)["boundary"]["status"] }
-		write["original_size"] = 1
+		write["object_size"] = len(data) - 1
 		assert.Equal(t, chatSyncMissing, commit())
-		write["original_size"] = len(content)
-		write["content_hash"] = chatSyncHash("different")
-		assert.Equal(t, chatSyncMissing, commit())
-		write["content_hash"] = chatSyncHash(content)
+		write["object_size"] = len(data)
 		require.Equal(t, model.ChatSyncSaved, commit())
+		require.Equal(t, model.ChatSyncUnchanged, commit())
+		assert.Zero(t, bucket.downloads, "bucket downloads are billed, so a commit must not read the content back")
 		rows, err := model.GetChatSyncSessions(env.userID, []string{"boundary"})
 		require.NoError(t, err)
 		require.Len(t, rows, 1)
