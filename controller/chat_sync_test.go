@@ -391,3 +391,81 @@ func TestChatSyncObjectStorage(t *testing.T) {
 		assert.Empty(t, bucket.keys())
 	})
 }
+
+func TestChatSyncReuploadDuringCleanup(t *testing.T) {
+	runClientDeviceDialects(t, func(t *testing.T, env *clientDeviceTestEnv) {
+		b := useFakeBucket(t)
+		started, finish := make(chan struct{}), make(chan struct{})
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost && r.URL.Query().Has("delete") {
+				close(started)
+				<-finish
+			}
+			b.ServeHTTP(w, r)
+		}))
+		defer srv.Close()
+		operation_setting.GetObjectStorageSetting().Endpoint = srv.URL
+		put := func(content, base string) any {
+			return env.upload(t, env.userJWT, "Phone", chatSession("rev", content, base))["rev"]["status"]
+		}
+		require.Equal(t, model.ChatSyncSaved, put("A", ""))
+		require.Equal(t, model.ChatSyncSaved, put("B", chatSyncHash("A")))
+		done := make(chan error, 1)
+		go func() { done <- service.RunObjectDeletions(t.Context(), objectstore.Current(), time.Now()) }()
+		select {
+		case <-started:
+		case err := <-done:
+			t.Fatalf("unexpected early completion %v", err)
+		case <-time.After(time.Second * 5):
+			close(finish)
+			t.Fatal("timeout")
+		}
+		result := func() any { defer close(finish); return put("A", chatSyncHash("B")) }()
+		require.NoError(t, <-done)
+		require.Equal(t, model.ChatSyncSaved, result)
+		status, body := env.do(t, http.MethodPost, "/api/user/chat-sessions/fetch", env.userJWT, map[string]any{"session_ids": []string{"rev"}})
+
+		require.Equal(t, http.StatusOK, status, body)
+		assert.Equal(t, "A", body["data"].(map[string]any)["sessions"].([]any)[0].(map[string]any)["content"])
+	})
+}
+
+func TestChatSyncDirectUncompressedLimit(t *testing.T) {
+	runClientDeviceDialects(t, func(t *testing.T, env *clientDeviceTestEnv) {
+		useFakeBucket(t)
+		content := "{\"messages\":[\"" + strings.Repeat("x", operation_setting.ChatSyncMaxSessionBytes) + "\"]}"
+		data, sha := gzipText(t, content)
+		write := map[string]any{"session_id": "big", "object_sha256": sha, "object_size": len(data), "content_hash": chatSyncHash(content)}
+		status, body := env.do(t, http.MethodPost, "/api/user/chat-sessions/intent", env.userJWT, map[string]any{"sessions": []any{write}})
+		require.Equal(t, http.StatusOK, status)
+		item := body["data"].(map[string]any)["sessions"].([]any)[0].(map[string]any)
+		code, _ := sendSigned(t, item["upload"].(map[string]any), data)
+		require.Equal(t, http.StatusOK, code)
+		result := env.upload(t, env.userJWT, "Phone", write)["big"]["status"]
+		require.Equal(t, chatSyncTooLarge, result)
+		rows, err := model.GetChatSyncSessions(env.userID, []string{"big"})
+		require.NoError(t, err)
+		assert.Empty(t, rows)
+	})
+}
+
+func TestChatSyncReadAfterDisable(t *testing.T) {
+	runClientDeviceDialects(t, func(t *testing.T, env *clientDeviceTestEnv) {
+		useFakeBucket(t)
+		require.Equal(t, model.ChatSyncSaved, env.upload(t, env.userJWT, "Phone", chatSession("rev", "A", ""))["rev"]["status"])
+		cfg := operation_setting.GetObjectStorageSetting()
+		cfg.SyncEnabled = false
+		for _, enabled := range []bool{true, false} {
+			cfg.Enabled = enabled
+			status, body := env.do(t, http.MethodPost, "/api/user/chat-sessions/fetch", env.userJWT, map[string]any{"session_ids": []string{"rev"}})
+			require.Equal(t, http.StatusOK, status, body)
+			assert.Equal(t, "A", body["data"].(map[string]any)["sessions"].([]any)[0].(map[string]any)["content"])
+		}
+		require.Equal(t, model.ChatSyncSaved, env.upload(t, env.userJWT, "Phone", chatSession("rev", "B", chatSyncHash("A")))["rev"]["status"])
+		rows, err := model.GetChatSyncSessions(env.userID, []string{"rev"})
+		require.NoError(t, err)
+		require.Len(t, rows, 1)
+		assert.Equal(t, model.StorageDatabase, rows[0].Storage)
+		assert.Equal(t, "B", string(rows[0].Content))
+	})
+}

@@ -209,3 +209,53 @@ func TestPlaygroundObjectStorage(t *testing.T) {
 		assert.Equal(t, "old content", response["data"].(map[string]any)["sessions"].([]any)[0].(map[string]any)["content"])
 	})
 }
+
+func TestPlaygroundRetryAcrossStorageFormats(t *testing.T) {
+	runClientDeviceDialects(t, func(t *testing.T, env *clientDeviceTestEnv) {
+		useFakeBucket(t)
+		path := "/api/playground/conversations"
+		status, body := env.do(t, http.MethodPost, path, env.userJWT, map[string]any{"operation_id": "create-conversation-review", "title": "Notes", "document": playgroundTestDocument()})
+		require.Equal(t, http.StatusOK, status, body)
+		id := int64(body["data"].(map[string]any)["id"].(float64))
+		path += fmt.Sprintf("/%d", id)
+		doc := playgroundTestDocument(playgroundTestMessage("m1", "hello"))
+		write := map[string]any{"operation_id": "save-conversation-review", "revision": 1, "title": "Notes", "document": doc}
+		status, body = env.do(t, http.MethodPut, path, env.userJWT, write)
+		require.Equal(t, http.StatusOK, status, body)
+		segments, err := model.GetPlaygroundSegments(env.userID, id)
+		require.NoError(t, err)
+		require.Len(t, segments, 1)
+		write["document"] = playgroundTestDocument()
+		write["segments"] = segments
+		status, body = env.do(t, http.MethodPut, path, env.userJWT, write)
+		require.Equal(t, http.StatusOK, status, body)
+		assert.EqualValues(t, 2, body["data"].(map[string]any)["revision"])
+		write["title"] = "Other title"
+		status, _ = env.do(t, http.MethodPut, path, env.userJWT, write)
+		assert.Equal(t, http.StatusConflict, status)
+	})
+}
+
+func TestPlaygroundReadAfterDisable(t *testing.T) {
+	runClientDeviceDialects(t, func(t *testing.T, env *clientDeviceTestEnv) {
+		useFakeBucket(t)
+		path := "/api/playground/conversations"
+		doc := playgroundTestDocument(playgroundTestMessage("m1", "keep"))
+		status, resp := env.do(t, http.MethodPost, path, env.userJWT, map[string]any{"operation_id": "create-operation-before-disable", "title": "Notes", "document": doc})
+		require.Equal(t, http.StatusOK, status, resp)
+		path += fmt.Sprintf("/%d", int64(resp["data"].(map[string]any)["id"].(float64)))
+		cfg := operation_setting.GetObjectStorageSetting()
+		cfg.Enabled = false
+		status, resp = env.do(t, http.MethodGet, path, env.userJWT, nil)
+		require.Equal(t, http.StatusOK, status, resp)
+		assert.Equal(t, []string{"m1"}, playgroundTestMessages(t, resp["data"].(map[string]any)))
+		status, resp = env.do(t, http.MethodPatch, path, env.userJWT, map[string]any{"operation_id": "edit-operation-after-disable", "revision": 1, "patch": map[string]any{"draft": "edit"}})
+		require.Equal(t, http.StatusOK, status, resp)
+		assert.Equal(t, "db", resp["data"].(map[string]any)["storage"])
+		cfg.Enabled = true
+		status, resp = env.do(t, http.MethodGet, path, env.userJWT, nil)
+		require.Equal(t, http.StatusOK, status, resp)
+		assert.Equal(t, []string{"m1"}, playgroundTestMessages(t, resp["data"].(map[string]any)))
+		assert.Equal(t, "edit", resp["data"].(map[string]any)["document"].(map[string]any)["draft"])
+	})
+}
