@@ -55,6 +55,8 @@ type PlaygroundSegment struct {
 	Size   int64  `json:"size"`
 	// Bytes is the length of the uncompressed JSON array.
 	Bytes int64 `json:"bytes"`
+	// Generation names this upload, or is empty for a legacy object.
+	Generation string `json:"generation,omitempty"`
 }
 
 func validSha256Hex(value string) bool {
@@ -106,6 +108,10 @@ func PlaygroundConversationPrefix(userId int, conversationId int64) string {
 // PlaygroundSegmentKey is where a segment object of a conversation lives.
 func PlaygroundSegmentKey(userId int, conversationId int64, hash string) string {
 	return objectstore.PlaygroundSegmentKey(userId, strconv.FormatInt(conversationId, 10), hash)
+}
+
+func (s PlaygroundSegment) ObjectKey(userID int, id int64) string {
+	return objectstore.VersionedKey(PlaygroundSegmentKey(userID, id, s.Hash), s.Generation)
 }
 
 func (row *PlaygroundConversation) segments() ([]PlaygroundSegment, error) {
@@ -214,7 +220,8 @@ func playgroundObjectColumns(store *objectstore.Store, userId int, conversationI
 		if err != nil {
 			return nil, err
 		}
-		if err := store.Put(ctx, PlaygroundSegmentKey(userId, conversationId, segment.Hash), packed, segment.Sha256, "application/json", "gzip"); err != nil {
+		segment.Generation = common.GetUUID()
+		if err := store.Put(ctx, segment.ObjectKey(userId, conversationId), packed, segment.Sha256, "application/json", "gzip"); err != nil {
 			common.SysLog(common.LogText("playground segment upload failed: %v", err))
 			return nil, ErrPlaygroundStorageUnavailable
 		}
@@ -263,49 +270,65 @@ func playgroundStoredColumns(row *PlaygroundConversation, document []byte) (map[
 // playgroundCommittedColumns stores a document whose messages the client
 // uploaded as segments. A segment the conversation already lists is taken as
 // it is; any other must be in the bucket, freshly uploaded, as described.
-func playgroundCommittedColumns(row *PlaygroundConversation, document []byte, segments []PlaygroundSegment) (map[string]any, error) {
+func playgroundCommittedColumns(row *PlaygroundConversation, document []byte, segments []PlaygroundSegment) (map[string]any, []int, error) {
 	if row.Storage != StorageObject {
-		return nil, ErrPlaygroundInvalid
+		return nil, nil, ErrPlaygroundInvalid
 	}
 	store := objectstore.Current()
 	if store == nil {
-		return nil, ErrPlaygroundStorageUnavailable
+		return nil, nil, ErrPlaygroundStorageUnavailable
 	}
 	fields, messages, err := splitPlaygroundDocument(document)
 	if err != nil || len(messages) != 0 {
-		return nil, ErrPlaygroundInvalid
+		return nil, nil, ErrPlaygroundInvalid
 	}
 	rest, err := common.Marshal(fields)
 	if err != nil {
-		return nil, ErrPlaygroundInvalid
+		return nil, nil, ErrPlaygroundInvalid
 	}
 	current, _ := row.segments()
-	listed := make(map[PlaygroundSegment]bool, len(current))
+	listed := make(map[string]PlaygroundSegment, len(current))
 	for _, segment := range current {
-		listed[segment] = true
+		listed[segment.Hash] = segment
 	}
 	ctx, cancel := playgroundObjectContext()
 	defer cancel()
 	cutoff := time.Now().Add(-PlaygroundSegmentFreshness)
 	total := int64(len(rest))
-	for _, segment := range segments {
+	var uploadIDs []int
+	for i, segment := range segments {
 		total += segment.Bytes
-		if listed[segment] {
+		if existing, ok := listed[segment.Hash]; ok {
+			if existing.Sha256 != segment.Sha256 || existing.Size != segment.Size || existing.Bytes != segment.Bytes {
+				return nil, nil, ErrPlaygroundSegmentMissing
+			}
+			segments[i] = existing
 			continue
 		}
-		info, err := store.Head(ctx, PlaygroundSegmentKey(row.UserId, row.Id, segment.Hash))
+		logical := PlaygroundSegmentKey(row.UserId, row.Id, segment.Hash)
+		pending, err := PendingObjectUpload(row.UserId, ObjectUploadPlaygroundSegment, logical, segment.Sha256, segment.Size, segment.Generation)
+		if errors.Is(err, ErrObjectUploadMissing) {
+			return nil, nil, ErrPlaygroundSegmentMissing
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+		segments[i].Generation, _ = objectstore.Generation(pending.ObjectKey, logical)
+		uploadIDs = append(uploadIDs, pending.Id)
+		info, err := store.Head(ctx, pending.ObjectKey)
 		if errors.Is(err, objectstore.ErrNotFound) {
-			return nil, ErrPlaygroundSegmentMissing
+			return nil, nil, ErrPlaygroundSegmentMissing
 		}
 		if err != nil {
 			common.SysLog(common.LogText("playground segment check failed: %v", err))
-			return nil, ErrPlaygroundStorageUnavailable
+			return nil, nil, ErrPlaygroundStorageUnavailable
 		}
 		if info.Size != segment.Size || (info.ChecksumSHA256 != "" && info.ChecksumSHA256 != segment.Sha256) || info.LastModified.Before(cutoff) {
-			return nil, ErrPlaygroundSegmentMissing
+			return nil, nil, ErrPlaygroundSegmentMissing
 		}
 	}
-	return playgroundSegmentColumns(rest, segments, total)
+	columns, err := playgroundSegmentColumns(rest, segments, total)
+	return columns, uploadIDs, err
 }
 
 // readPlaygroundSegment downloads one segment and returns its messages,
@@ -362,7 +385,7 @@ func (row *PlaygroundConversation) objectDocument() (json.RawMessage, error) {
 		limit <- struct{}{}
 		wg.Go(func() {
 			defer func() { <-limit }()
-			parts[i], errs[i] = readPlaygroundSegment(ctx, store, PlaygroundSegmentKey(row.UserId, row.Id, segment.Hash), segment)
+			parts[i], errs[i] = readPlaygroundSegment(ctx, store, segment.ObjectKey(row.UserId, row.Id), segment)
 		})
 	}
 	wg.Wait()
@@ -464,11 +487,11 @@ func RecentObjectPlaygroundConversations(sinceMillis int64, afterId int64, limit
 	return rows, err
 }
 
-// PlaygroundSegmentHashes returns the hashes a conversation lists now, or
+// PlaygroundSegmentKeys returns the physical object keys a conversation lists now, or
 // none when it is gone.
-func PlaygroundSegmentHashes(id int64) (map[string]bool, error) {
+func PlaygroundSegmentKeys(id int64) (map[string]bool, error) {
 	var row PlaygroundConversation
-	err := playgroundDB().Select("id", "segments").Where("id = ? AND storage = ?", id, StorageObject).First(&row).Error
+	err := playgroundDB().Select("id", "user_id", "segments").Where("id = ? AND storage = ?", id, StorageObject).First(&row).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return map[string]bool{}, nil
 	}
@@ -479,11 +502,11 @@ func PlaygroundSegmentHashes(id int64) (map[string]bool, error) {
 	if err != nil {
 		return nil, err
 	}
-	hashes := make(map[string]bool, len(segments))
+	keys := make(map[string]bool, len(segments))
 	for _, segment := range segments {
-		hashes[segment.Hash] = true
+		keys[segment.ObjectKey(row.UserId, id)] = true
 	}
-	return hashes, nil
+	return keys, nil
 }
 
 // playgroundColumnBytes is the document size the columns record.

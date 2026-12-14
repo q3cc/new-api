@@ -37,6 +37,7 @@ import {
 export type ConversationSegment = {
   /** SHA-256 of the uncompressed JSON array; names the segment. */
   hash: string
+  generation?: string
   /** SHA-256 and length of the stored gzip bytes. */
   sha256: string
   size: number
@@ -308,7 +309,7 @@ export async function uploadSegmentMessages(
           // list; the server saves the whole document instead.
           throw new SegmentTransferError('A known segment is gone')
         }
-        committed.set(segment.hash, segment)
+        committed.set(segment.hash, intent.segment ?? segment)
         uploads.push({ hash: segment.hash, signed: intent.upload })
       } else {
         throw new SegmentTransferError('A segment was not accepted')

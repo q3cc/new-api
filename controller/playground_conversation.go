@@ -231,7 +231,7 @@ func chargePlaygroundSegments(c *gin.Context, userId int, id int64, segments []m
 	}
 	charges := make([]objectstore.ObjectCharge, 0, len(segments))
 	for _, segment := range segments {
-		charges = append(charges, objectstore.ObjectCharge{Key: model.PlaygroundSegmentKey(userId, id, segment.Hash), Size: segment.Size})
+		charges = append(charges, objectstore.ObjectCharge{Key: segment.ObjectKey(userId, id), Size: segment.Size})
 	}
 	return chargeObjectTransfer(c, userId, objectstore.Download, charges, store)
 }
@@ -275,7 +275,7 @@ func SignPlaygroundSegments(c *gin.Context) {
 	store := objectstore.Current()
 	downloads := make(map[string]objectstore.SignedRequest, len(wanted))
 	for _, segment := range wanted {
-		download, err := store.PresignGet(c.Request.Context(), model.PlaygroundSegmentKey(userId, id, segment.Hash))
+		download, err := store.PresignGet(c.Request.Context(), segment.ObjectKey(userId, id))
 		if err != nil {
 			playgroundError(c, model.ErrPlaygroundStorageUnavailable)
 			return
@@ -335,13 +335,14 @@ func IntentPlaygroundSegments(c *gin.Context) {
 			playgroundError(c, err)
 			return
 		}
-		key := model.PlaygroundSegmentKey(userId, id, segment.Hash)
+		segment.Generation = common.GetUUID()
+		key := segment.ObjectKey(userId, id)
 		upload, err := store.PresignPut(c.Request.Context(), key, segment.Size, segment.Sha256, "application/json", "gzip")
 		if err != nil {
 			playgroundError(c, model.ErrPlaygroundStorageUnavailable)
 			return
 		}
-		intents = append(intents, intent{Hash: segment.Hash, Status: "upload", Upload: &upload})
+		intents = append(intents, intent{Hash: segment.Hash, Status: "upload", Segment: &segment, Upload: &upload})
 		charges = append(charges, objectstore.ObjectCharge{Key: key, Size: segment.Size})
 		uploads = append(uploads, model.ObjectUpload{
 			UserId: userId, Purpose: model.ObjectUploadPlaygroundSegment, ObjectKey: key,

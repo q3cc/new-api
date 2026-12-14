@@ -187,6 +187,7 @@ it('uploads only the segments the conversation does not list and commits the lis
         {
           hash: tail.segment.hash,
           status: 'upload',
+          segment: { ...tail.segment, generation: 'new-upload' },
           upload: {
             method: 'PUT',
             url: 'https://bucket/tail',
@@ -220,6 +221,7 @@ it('uploads only the segments the conversation does not list and commits the lis
   )
   const body = JSON.parse(put.mock.calls[0][1] as string)
   expect(body.document.messages).toEqual([])
+  expect(body.segments[1].generation).toBe('new-upload')
   expect(body.segments.map((item: ConversationSegment) => item.hash)).toEqual([
     kept.segment.hash,
     tail.segment.hash,

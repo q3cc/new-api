@@ -199,28 +199,32 @@ func IntentChatSyncSessions(c *gin.Context) {
 	}
 
 	type intent struct {
-		SessionId string                     `json:"session_id"`
-		Status    string                     `json:"status"`
-		Upload    *objectstore.SignedRequest `json:"upload,omitempty"`
+		Generation string                     `json:"generation,omitempty"`
+		SessionId  string                     `json:"session_id"`
+		Status     string                     `json:"status"`
+		Upload     *objectstore.SignedRequest `json:"upload,omitempty"`
 	}
 	intents := make([]intent, 0, len(request.Sessions))
 	var charges []objectstore.ObjectCharge
 	var uploads []model.ObjectUpload
 	now := time.Now()
 	for _, session := range request.Sessions {
-		key := objectstore.SyncSessionKey(identity.UserID, session.SessionId, session.ObjectSha256)
+		logical := objectstore.SyncSessionKey(identity.UserID, session.SessionId, session.ObjectSha256)
+		generation, exists := objectstore.Generation(existing[session.SessionId], logical)
 		switch {
 		case session.ObjectSize > operation_setting.ChatSyncMaxSessionBytes:
 			intents = append(intents, intent{SessionId: session.SessionId, Status: chatSyncTooLarge})
-		case existing[session.SessionId] == key:
-			intents = append(intents, intent{SessionId: session.SessionId, Status: chatSyncIntentExists})
+		case exists:
+			intents = append(intents, intent{SessionId: session.SessionId, Status: chatSyncIntentExists, Generation: generation})
 		default:
+			generation = common.GetUUID()
+			key := objectstore.VersionedKey(logical, generation)
 			upload, err := store.PresignPut(c.Request.Context(), key, session.ObjectSize, session.ObjectSha256, "application/octet-stream", "gzip")
 			if err != nil {
 				common.ApiError(c, err)
 				return
 			}
-			intents = append(intents, intent{SessionId: session.SessionId, Status: chatSyncIntentUpload, Upload: &upload})
+			intents = append(intents, intent{SessionId: session.SessionId, Status: chatSyncIntentUpload, Upload: &upload, Generation: generation})
 			charges = append(charges, objectstore.ObjectCharge{Key: key, Size: session.ObjectSize})
 			uploads = append(uploads, model.ObjectUpload{
 				UserId: identity.UserID, Purpose: model.ObjectUploadSyncSession, ObjectKey: key,
@@ -289,8 +293,28 @@ func UploadChatSyncSessions(c *gin.Context) {
 		var object *model.ChatSyncObject
 		switch {
 		case direct:
-			key := objectstore.SyncSessionKey(identity.UserID, write.SessionId, write.ObjectSha256)
-			err := store.Verify(c.Request.Context(), key, write.ObjectSize, write.ObjectSha256)
+			logical := objectstore.SyncSessionKey(identity.UserID, write.SessionId, write.ObjectSha256)
+			keys, err := model.GetChatSyncSessionKeys(identity.UserID, []string{write.SessionId})
+			if err != nil {
+				common.ApiError(c, err)
+				return
+			}
+			key := keys[write.SessionId]
+			object = &model.ChatSyncObject{Size: write.ObjectSize}
+			if _, ok := objectstore.Generation(key, logical); !ok {
+				pending, err := model.PendingObjectUpload(identity.UserID, model.ObjectUploadSyncSession, logical, write.ObjectSha256, write.ObjectSize, write.Generation)
+				if errors.Is(err, model.ErrObjectUploadMissing) {
+					results = append(results, model.ChatSyncResult{SessionId: write.SessionId, Status: chatSyncMissing})
+					continue
+				}
+				if err != nil {
+					common.ApiError(c, err)
+					return
+				}
+				key, object.UploadID = pending.ObjectKey, pending.Id
+			}
+			object.Key = key
+			err = store.Verify(c.Request.Context(), key, write.ObjectSize, write.ObjectSha256)
 			if errors.Is(err, objectstore.ErrNotFound) {
 				results = append(results, model.ChatSyncResult{SessionId: write.SessionId, Status: chatSyncMissing})
 				continue
@@ -299,7 +323,6 @@ func UploadChatSyncSessions(c *gin.Context) {
 				common.ApiErrorStatus(c, http.StatusBadGateway, common.NewMessage("Cloud storage is unavailable. Try again later."))
 				return
 			}
-			object = &model.ChatSyncObject{Key: key, Size: write.ObjectSize}
 		case store != nil:
 			// An older client sends the content; the server stores it in the
 			// bucket on its behalf.
@@ -311,6 +334,10 @@ func UploadChatSyncSessions(c *gin.Context) {
 			object = stored
 		}
 		result, err := model.SaveChatSyncSession(identity.UserID, write, object, deviceName, limits, now)
+		if errors.Is(err, model.ErrObjectUploadMissing) {
+			results = append(results, model.ChatSyncResult{SessionId: write.SessionId, Status: chatSyncMissing})
+			continue
+		}
 		if err != nil {
 			common.ApiError(c, err)
 			return

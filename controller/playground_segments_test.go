@@ -149,7 +149,11 @@ func TestPlaygroundObjectStorage(t *testing.T) {
 		late, lateBytes := playgroundTestSegment(t, playgroundTestMessage("m4", "late"))
 		code, _ = sendSigned(t, intent(id, late)[late["hash"].(string)]["upload"].(map[string]any), lateBytes)
 		require.Equal(t, http.StatusOK, code)
-		bucket.age(objectstore.PlaygroundSegmentKey(env.userID, fmt.Sprint(id), late["hash"].(string)), 2*time.Hour)
+		for _, key := range bucket.keys() {
+			if strings.HasSuffix(key, late["hash"].(string)+".json.gz") {
+				bucket.age(key, 2*time.Hour)
+			}
+		}
 		status, response = commit(id, 2, "commit-operation-0003", firstSegment, tail, late)
 		assert.Equal(t, http.StatusConflict, status)
 		assert.Equal(t, "SEGMENT_MISSING", response["code"])
@@ -257,5 +261,28 @@ func TestPlaygroundReadAfterDisable(t *testing.T) {
 		require.Equal(t, http.StatusOK, status, resp)
 		assert.Equal(t, []string{"m1"}, playgroundTestMessages(t, resp["data"].(map[string]any)))
 		assert.Equal(t, "edit", resp["data"].(map[string]any)["document"].(map[string]any)["draft"])
+	})
+}
+
+func TestPlaygroundSweepKeepsOnlyCurrentGeneration(t *testing.T) {
+	runClientDeviceDialects(t, func(t *testing.T, env *clientDeviceTestEnv) {
+		bucket := useFakeBucket(t)
+		path := "/api/playground/conversations"
+		first := playgroundTestDocument(playgroundTestMessage("m1", "A"))
+		status, body := env.do(t, http.MethodPost, path, env.userJWT, map[string]any{"operation_id": "create-before-revert", "title": "Notes", "document": first})
+		require.Equal(t, http.StatusOK, status, body)
+		id := int64(body["data"].(map[string]any)["id"].(float64))
+		path += fmt.Sprintf("/%d", id)
+		for i, doc := range []map[string]any{playgroundTestDocument(playgroundTestMessage("m2", "B")), first} {
+			status, body = env.do(t, http.MethodPut, path, env.userJWT, map[string]any{"operation_id": fmt.Sprintf("operation-revert-%d", i), "revision": i + 1, "title": "Notes", "document": doc})
+			require.Equal(t, http.StatusOK, status, body)
+		}
+		require.Len(t, bucket.keys(), 3)
+		bucket.age(model.PlaygroundConversationPrefix(env.userID, id), 25*time.Hour)
+		require.NoError(t, service.SweepPlaygroundSegments(t.Context(), objectstore.Current(), time.Now()))
+		assert.Len(t, bucket.keys(), 1)
+		status, body = env.do(t, http.MethodGet, path, env.userJWT, nil)
+		require.Equal(t, http.StatusOK, status, body)
+		assert.Equal(t, []string{"m1"}, playgroundTestMessages(t, body["data"].(map[string]any)))
 	})
 }

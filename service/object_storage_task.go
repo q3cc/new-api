@@ -3,7 +3,6 @@ package service
 import (
 	"context"
 	"errors"
-	"path"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -167,7 +166,7 @@ func SweepPlaygroundSegments(ctx context.Context, store *objectstore.Store, now 
 			}
 			// The list is read after the bucket, so a segment committed
 			// meanwhile is seen as listed.
-			listed, err := model.PlaygroundSegmentHashes(row.Id)
+			listed, err := model.PlaygroundSegmentKeys(row.Id)
 			if err != nil {
 				return err
 			}
@@ -179,8 +178,7 @@ func SweepPlaygroundSegments(ctx context.Context, store *objectstore.Store, now 
 			}
 			var orphans []objectstore.ObjectVersion
 			for _, version := range versions {
-				hash := strings.TrimSuffix(path.Base(version.Key), ".json.gz")
-				if !listed[hash] && newest[version.Key].Before(cutoff) {
+				if !listed[version.Key] && newest[version.Key].Before(cutoff) {
 					orphans = append(orphans, version)
 				}
 			}
@@ -194,33 +192,17 @@ func SweepPlaygroundSegments(ctx context.Context, store *objectstore.Store, now 
 	}
 }
 
-// RemoveExpiredObjectUploads removes the objects of expired upload links that
-// nothing references, then their records.
+// RemoveExpiredObjectUploads retires abandoned uploads before deleting their objects.
 func RemoveExpiredObjectUploads(ctx context.Context, store *objectstore.Store, now time.Time) error {
 	for {
-		uploads, err := model.ExpiredObjectUploads(now.Unix(), objectStorageBatch)
-		if err != nil || len(uploads) == 0 {
+		count, err := model.QueueExpiredObjectUploads(now.Unix(), objectStorageBatch)
+		if err != nil || count == 0 {
 			return err
 		}
-		var orphans []string
-		ids := make([]int, 0, len(uploads))
-		for _, upload := range uploads {
-			referenced, err := model.ObjectKeyReferenced(upload.ObjectKey)
-			if err != nil {
-				return err
-			}
-			if !referenced {
-				orphans = append(orphans, upload.ObjectKey)
-			}
-			ids = append(ids, upload.Id)
-		}
-		if err := store.DeleteKeys(ctx, orphans); err != nil {
+		if err := RunObjectDeletions(ctx, store, now); err != nil {
 			return err
 		}
-		if err := model.DeleteObjectUploads(ids); err != nil {
-			return err
-		}
-		if len(uploads) < objectStorageBatch {
+		if count < objectStorageBatch {
 			return nil
 		}
 	}

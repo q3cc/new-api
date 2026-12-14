@@ -413,9 +413,10 @@ func SavePlaygroundConversation(userId int, id int64, write PlaygroundWrite) (*P
 		return playgroundUnchangedSave(userId, id, write, hash)
 	}
 	var columns map[string]any
+	var uploadIDs []int
 	var err error
 	if write.Segments != nil {
-		columns, err = playgroundCommittedColumns(&current, write.Document, write.Segments)
+		columns, uploadIDs, err = playgroundCommittedColumns(&current, write.Document, write.Segments)
 	} else {
 		columns, err = playgroundStoredColumns(&current, write.Document)
 	}
@@ -424,11 +425,22 @@ func SavePlaygroundConversation(userId int, id int64, write PlaygroundWrite) (*P
 	}
 	now := time.Now().UnixMilli()
 	columns["title"], columns["revision"], columns["last_operation"], columns["last_hash"], columns["update_time"] = write.Title, write.Revision+1, write.OperationId, hash, now
-	result := playgroundDB().Model(&PlaygroundConversation{}).Where("user_id = ? AND id = ? AND revision = ? AND last_operation <> ?", userId, id, write.Revision, write.OperationId).Updates(columns)
-	if result.Error != nil {
-		return nil, result.Error
+	var updated bool
+	err = playgroundDB().Transaction(func(tx *gorm.DB) error {
+		result := tx.Model(&PlaygroundConversation{}).Where("user_id = ? AND id = ? AND revision = ? AND last_operation <> ?", userId, id, write.Revision, write.OperationId).Updates(columns)
+		if result.Error != nil || result.RowsAffected != 1 {
+			return result.Error
+		}
+		updated = true
+		return consumeObjectUploads(tx, uploadIDs)
+	})
+	if errors.Is(err, ErrObjectUploadMissing) {
+		return nil, ErrPlaygroundSegmentMissing
 	}
-	if result.RowsAffected == 1 {
+	if err != nil {
+		return nil, err
+	}
+	if updated {
 		// The update itself is the answer; a writer that lands right after it
 		// must not turn this success into a conflict.
 		var row PlaygroundConversation

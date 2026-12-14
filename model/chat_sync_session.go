@@ -9,6 +9,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/pkg/objectstore"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
@@ -58,13 +59,15 @@ type ChatSyncWrite struct {
 	ContentHash  string `json:"content_hash"`
 	ObjectSha256 string `json:"object_sha256"`
 	ObjectSize   int64  `json:"object_size"`
+	Generation   string `json:"generation,omitempty"`
 }
 
 // ChatSyncObject is where SaveChatSyncSession records content the bucket
 // holds; the caller has checked that the object exists.
 type ChatSyncObject struct {
-	Key  string
-	Size int64
+	Key      string
+	Size     int64
+	UploadID int
 }
 
 // ChatSyncLimits bound what one user may store.
@@ -176,6 +179,9 @@ func SaveChatSyncSession(userID int, write ChatSyncWrite, object *ChatSyncObject
 			return nil
 		}
 
+		if object != nil && object.UploadID == 0 && (!found || existing.ObjectKey != object.Key) {
+			return ErrObjectUploadMissing
+		}
 		count, bytes, err := ChatSyncUsageWithTx(tx, userID)
 		if err != nil {
 			return err
@@ -189,6 +195,11 @@ func SaveChatSyncSession(userID int, write ChatSyncWrite, object *ChatSyncObject
 			return nil
 		}
 
+		if object != nil && object.UploadID != 0 {
+			if err := consumeObjectUploads(tx, []int{object.UploadID}); err != nil {
+				return err
+			}
+		}
 		values := map[string]any{
 			"name": write.Name, "content": LongText(content), "content_hash": hash, "size": size,
 			"message_count": write.MessageCount, "client_updated_at": write.ClientUpdatedAt,
@@ -232,7 +243,7 @@ func DeleteChatSyncSession(userID int, sessionID string, now int64) (bool, error
 	deleted := false
 	err := chatSyncDB().Transaction(func(tx *gorm.DB) error {
 		var existing ChatSyncSession
-		err := tx.Omit("content").Where("user_id = ? AND session_id = ?", userID, sessionID).First(&existing).Error
+		err := lockForUpdate(tx).Omit("content").Where("user_id = ? AND session_id = ?", userID, sessionID).First(&existing).Error
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil
 		}
@@ -263,19 +274,19 @@ func StoreChatSyncContent(ctx context.Context, store *objectstore.Store, userID 
 	data := compressed.Bytes()
 	sum := sha256.Sum256(data)
 	objectSha := hex.EncodeToString(sum[:])
-	key := objectstore.SyncSessionKey(userID, sessionID, objectSha)
+	key := objectstore.VersionedKey(objectstore.SyncSessionKey(userID, sessionID, objectSha), common.GetUUID())
 	now := time.Now()
 	upload := ObjectUpload{
 		UserId: userID, Purpose: ObjectUploadSyncSession, ObjectKey: key, Size: int64(len(data)), Sha256: objectSha,
 		ExpiresAt: now.Add(time.Hour).Unix(), CreatedAt: now.Unix(),
 	}
-	if err := RecordObjectUploads([]ObjectUpload{upload}); err != nil {
+	if err := DB.Create(&upload).Error; err != nil {
 		return nil, err
 	}
 	if err := store.Put(ctx, key, data, objectSha, "application/octet-stream", "gzip"); err != nil {
 		return nil, err
 	}
-	return &ChatSyncObject{Key: key, Size: int64(len(data))}, nil
+	return &ChatSyncObject{Key: key, Size: int64(len(data)), UploadID: upload.Id}, nil
 }
 
 // ChatSyncSessionsInDatabase lists up to limit sessions, after afterID,
@@ -302,8 +313,16 @@ func MoveChatSyncSessionToObject(ctx context.Context, store *objectstore.Store, 
 	if err != nil {
 		return false, err
 	}
-	result := chatSyncDB().Model(&ChatSyncSession{}).
-		Where("id = ? AND storage = ? AND content_hash = ? AND updated_at = ?", row.Id, StorageDatabase, row.ContentHash, row.UpdatedAt).
-		Updates(map[string]any{"storage": StorageObject, "object_key": object.Key, "content": LongText(""), "size": object.Size})
-	return result.RowsAffected == 1, result.Error
+	moved := false
+	err = chatSyncDB().Transaction(func(tx *gorm.DB) error {
+		result := tx.Model(&ChatSyncSession{}).
+			Where("id = ? AND storage = ? AND content_hash = ? AND updated_at = ?", row.Id, StorageDatabase, row.ContentHash, row.UpdatedAt).
+			Updates(map[string]any{"storage": StorageObject, "object_key": object.Key, "content": LongText(""), "size": object.Size})
+		if result.Error != nil || result.RowsAffected != 1 {
+			return result.Error
+		}
+		moved = true
+		return consumeObjectUploads(tx, []int{object.UploadID})
+	})
+	return moved && err == nil, err
 }

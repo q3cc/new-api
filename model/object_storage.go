@@ -1,8 +1,10 @@
 package model
 
 import (
+	"errors"
 	"regexp"
 	"strconv"
+	"time"
 
 	"github.com/QuantumNous/new-api/pkg/objectstore"
 	"gorm.io/gorm"
@@ -67,19 +69,62 @@ func QueueObjectDeletionsWithTx(tx *gorm.DB, now int64, keys ...string) error {
 	return tx.Create(&rows).Error
 }
 
-// ExpiredObjectUploads returns up to limit upload records that expired by now.
-func ExpiredObjectUploads(now int64, limit int) ([]ObjectUpload, error) {
-	uploads := []ObjectUpload{}
-	err := DB.Where("expires_at < ?", now).Order("id").Limit(limit).Find(&uploads).Error
-	return uploads, err
+var ErrObjectUploadMissing = errors.New("object upload is no longer pending")
+
+// PendingObjectUpload resolves an intent from server records. Older clients
+// only echo the hashes, so match their latest pending upload of these bytes.
+func PendingObjectUpload(userID int, purpose, logical, sha string, size int64, generation string) (*ObjectUpload, error) {
+	var uploads []ObjectUpload
+	query := DB.Where("user_id = ? AND purpose = ? AND sha256 = ? AND size = ? AND expires_at >= ?", userID, purpose, sha, size, time.Now().Unix())
+	if generation != "" {
+		query = query.Where("object_key = ?", objectstore.VersionedKey(logical, generation))
+	}
+	if err := query.Order("id DESC").Find(&uploads).Error; err != nil {
+		return nil, err
+	}
+	for _, u := range uploads {
+		if version, ok := objectstore.Generation(u.ObjectKey, logical); ok && version != "" && (generation == "" || version == generation) {
+			return &u, nil
+		}
+	}
+	return nil, ErrObjectUploadMissing
 }
 
-// DeleteObjectUploads removes upload records.
-func DeleteObjectUploads(ids []int) error {
+// A generation can be published only once. The publisher and cleanup
+// compete for the same rows and commit their changes in one transaction.
+func consumeObjectUploads(tx *gorm.DB, ids []int) error {
 	if len(ids) == 0 {
 		return nil
 	}
-	return DB.Where("id IN ?", ids).Delete(&ObjectUpload{}).Error
+	result := tx.Where("id IN ? AND expires_at >= ?", ids, time.Now().Unix()).Delete(&ObjectUpload{})
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected != int64(len(ids)) {
+		return ErrObjectUploadMissing
+	}
+	return nil
+}
+
+// QueueExpiredObjectUploads moves expired intents to the durable deletion
+// queue. No object is removed before the claim has committed.
+func QueueExpiredObjectUploads(now int64, limit int) (int, error) {
+	var uploads []ObjectUpload
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		if err := lockForUpdate(tx).Where("expires_at < ?", now).Order("id").Limit(limit).Find(&uploads).Error; err != nil || len(uploads) == 0 {
+			return err
+		}
+		ids := make([]int, len(uploads))
+		keys := make([]string, len(uploads))
+		for i, u := range uploads {
+			ids[i], keys[i] = u.Id, u.ObjectKey
+		}
+		if err := tx.Where("id IN ?", ids).Delete(&ObjectUpload{}).Error; err != nil {
+			return err
+		}
+		return QueueObjectDeletionsWithTx(tx, now, keys...)
+	})
+	return len(uploads), err
 }
 
 // DueObjectDeletions returns up to limit queued removals due by now.
@@ -108,8 +153,8 @@ func PendingObjectDeletions() (int64, error) {
 }
 
 var (
-	syncObjectKeyPattern       = regexp.MustCompile(`^u/(\d+)/sync/([A-Za-z0-9_-]{1,64})/[0-9a-f]{64}\.gz$`)
-	playgroundObjectKeyPattern = regexp.MustCompile(`^u/(\d+)/pg/(\d+)/seg/([0-9a-f]{64})\.json\.gz$`)
+	syncObjectKeyPattern       = regexp.MustCompile(`^u/(\d+)/sync/([A-Za-z0-9_-]{1,64})/(?:[0-9a-f]{32}/)?[0-9a-f]{64}\.gz$`)
+	playgroundObjectKeyPattern = regexp.MustCompile(`^u/(\d+)/pg/(\d+)/seg/(?:[0-9a-f]{32}/)?[0-9a-f]{64}\.json\.gz$`)
 )
 
 // ObjectKeyReferenced reports whether stored metadata still points at key.
@@ -131,8 +176,8 @@ func ObjectKeyReferenced(key string) (bool, error) {
 		if err != nil {
 			return true, err
 		}
-		hashes, err := PlaygroundSegmentHashes(id)
-		return hashes[match[3]], err
+		keys, err := PlaygroundSegmentKeys(id)
+		return keys[key], err
 	}
 	return true, nil
 }

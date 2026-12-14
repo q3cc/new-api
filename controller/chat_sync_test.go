@@ -358,7 +358,9 @@ func TestChatSyncObjectStorage(t *testing.T) {
 		require.Equal(t, http.StatusOK, status)
 		store := objectstore.Current()
 		require.NoError(t, service.RunObjectDeletions(ctx, store, time.Now()))
-		assert.Equal(t, []string{objectstore.SyncSessionKey(env.userID, "s-1", sha2)}, bucket.keys())
+		stored, err := model.GetChatSyncSessionKeys(env.userID, []string{"s-1"})
+		require.NoError(t, err)
+		assert.Equal(t, []string{stored["s-1"]}, bucket.keys())
 
 		// An upload nobody committed is removed once its record expires.
 		orphan, orphanSha := gzipText(t, "abandoned")
@@ -366,11 +368,11 @@ func TestChatSyncObjectStorage(t *testing.T) {
 		code, _ = sendSigned(t, signed["upload"].(map[string]any), orphan)
 		require.Equal(t, http.StatusOK, code)
 		require.NoError(t, service.RemoveExpiredObjectUploads(ctx, store, time.Now().Add(2*time.Hour)))
-		assert.Equal(t, []string{objectstore.SyncSessionKey(env.userID, "s-1", sha2)}, bucket.keys())
+		assert.Equal(t, []string{stored["s-1"]}, bucket.keys())
 
 		// Downloads count against the daily allowance (1 MiB here).
 		noise := make([]byte, 1600<<10)
-		_, err := rand.Read(noise)
+		_, err = rand.Read(noise)
 		require.NoError(t, err)
 		large := base64.StdEncoding.EncodeToString(noise)
 		largeData, largeSha := gzipText(t, large)
@@ -420,11 +422,13 @@ func TestChatSyncReuploadDuringCleanup(t *testing.T) {
 			close(finish)
 			t.Fatal("timeout")
 		}
-		result := func() any { defer close(finish); return put("A", chatSyncHash("B")) }()
+		result := func() any {
+			defer close(finish)
+			return put("A", chatSyncHash("B"))
+		}()
 		require.NoError(t, <-done)
 		require.Equal(t, model.ChatSyncSaved, result)
 		status, body := env.do(t, http.MethodPost, "/api/user/chat-sessions/fetch", env.userJWT, map[string]any{"session_ids": []string{"rev"}})
-
 		require.Equal(t, http.StatusOK, status, body)
 		assert.Equal(t, "A", body["data"].(map[string]any)["sessions"].([]any)[0].(map[string]any)["content"])
 	})
@@ -467,5 +471,36 @@ func TestChatSyncReadAfterDisable(t *testing.T) {
 		require.Len(t, rows, 1)
 		assert.Equal(t, model.StorageDatabase, rows[0].Storage)
 		assert.Equal(t, "B", string(rows[0].Content))
+	})
+}
+
+func TestChatSyncExpiredIntentCannotReplaceNewUpload(t *testing.T) {
+	runClientDeviceDialects(t, func(t *testing.T, env *clientDeviceTestEnv) {
+		bucket := useFakeBucket(t)
+		data, sha := gzipText(t, "same")
+		session := map[string]any{"session_id": "retry", "object_sha256": sha, "object_size": len(data), "content_hash": chatSyncHash("same")}
+		upload := func() string {
+			status, body := env.do(t, http.MethodPost, "/api/user/chat-sessions/intent", env.userJWT, map[string]any{"sessions": []any{session}})
+			require.Equal(t, http.StatusOK, status, body)
+			intent := body["data"].(map[string]any)["sessions"].([]any)[0].(map[string]any)
+			code, _ := sendSigned(t, intent["upload"].(map[string]any), data)
+			require.Equal(t, http.StatusOK, code)
+			return intent["generation"].(string)
+		}
+		first := upload()
+		count, err := model.QueueExpiredObjectUploads(time.Now().Add(2*time.Hour).Unix(), 10)
+		require.NoError(t, err)
+		require.Equal(t, 1, count)
+		next := upload()
+		require.NotEqual(t, first, next)
+		session["generation"] = first
+		assert.Equal(t, chatSyncMissing, env.upload(t, env.userJWT, "Phone", session)["retry"]["status"])
+		session["generation"] = next
+		require.Equal(t, model.ChatSyncSaved, env.upload(t, env.userJWT, "Phone", session)["retry"]["status"])
+		require.NoError(t, service.RunObjectDeletions(t.Context(), objectstore.Current(), time.Now().Add(3*time.Hour)))
+		assert.Len(t, bucket.keys(), 1)
+		status, body := env.do(t, http.MethodPost, "/api/user/chat-sessions/fetch", env.userJWT, map[string]any{"session_ids": []string{"retry"}})
+		require.Equal(t, http.StatusOK, status, body)
+		assert.Equal(t, "same", body["data"].(map[string]any)["sessions"].([]any)[0].(map[string]any)["content"])
 	})
 }
