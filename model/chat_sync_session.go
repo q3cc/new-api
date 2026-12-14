@@ -60,6 +60,8 @@ type ChatSyncWrite struct {
 	ObjectSha256 string `json:"object_sha256"`
 	ObjectSize   int64  `json:"object_size"`
 	Generation   string `json:"generation,omitempty"`
+	// OriginalSize is the UTF-8 length before compression. Older clients omit it.
+	OriginalSize int64 `json:"original_size,omitempty"`
 }
 
 // ChatSyncObject is where SaveChatSyncSession records content the bucket

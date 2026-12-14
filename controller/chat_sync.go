@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"io"
 	"net/http"
@@ -25,6 +27,11 @@ import (
 const (
 	chatSyncBatchSessions = 100
 	chatSyncUploadLimit   = 16 << 20
+	// Allow gzip overhead even for incompressible content at the logical limit.
+	chatSyncObjectLimit = operation_setting.ChatSyncMaxSessionBytes + (64 << 10)
+	// Older direct clients could save larger sessions. Keep a bounded recovery
+	// path for those rows. Direct downloads remain available above this limit.
+	chatSyncLegacyReadLimit = 16 << 20
 )
 
 // chatSyncIntentSessions bounds the uploads one intent request signs.
@@ -33,8 +40,9 @@ const chatSyncIntentSessions = 64
 // TooLarge and Missing are reported per session; the other outcomes come from
 // the model. Missing means the client committed an object it never uploaded.
 const (
-	chatSyncTooLarge = "too_large"
-	chatSyncMissing  = "missing"
+	chatSyncTooLarge    = "too_large"
+	chatSyncMissing     = "missing"
+	chatSyncUnavailable = "unavailable"
 )
 
 // Outcomes of an upload intent: the client must upload the object, or the
@@ -54,6 +62,7 @@ var (
 // Download of the gzip object.
 type chatSyncFetched struct {
 	model.ChatSyncSession
+	Status   string                     `json:"status,omitempty"`
 	Content  *string                    `json:"content,omitempty"`
 	Download *objectstore.SignedRequest `json:"download,omitempty"`
 }
@@ -85,6 +94,7 @@ func ListChatSyncSessions(c *gin.Context) {
 			"max_sessions":      limits.MaxSessions,
 			"max_bytes":         limits.MaxBytes,
 			"max_session_bytes": operation_setting.ChatSyncMaxSessionBytes,
+			"max_object_bytes":  chatSyncObjectLimit,
 			"batch_sessions":    chatSyncBatchSessions,
 			"batch_bytes":       chatSyncUploadLimit,
 		},
@@ -118,11 +128,7 @@ func FetchChatSyncSessions(c *gin.Context) {
 	store := objectstore.ReadStore()
 	var charges []objectstore.ObjectCharge
 	for _, session := range sessions {
-		if session.Storage == model.StorageObject {
-			if store == nil {
-				common.ApiErrorStatus(c, http.StatusServiceUnavailable, common.NewMessage("Cloud storage is unavailable. Try again later."))
-				return
-			}
+		if session.Storage == model.StorageObject && store != nil {
 			charges = append(charges, objectstore.ObjectCharge{Key: session.ObjectKey, Size: session.Size})
 		}
 	}
@@ -130,12 +136,16 @@ func FetchChatSyncSessions(c *gin.Context) {
 		return
 	}
 	items := make([]chatSyncFetched, 0, len(sessions))
+	unavailable := 0
 	for _, session := range sessions {
 		item := chatSyncFetched{ChatSyncSession: session}
 		switch {
 		case session.Storage != model.StorageObject:
 			content := string(session.Content)
 			item.Content = &content
+		case store == nil:
+			item.Status = chatSyncUnavailable
+			unavailable++
 		case request.Direct:
 			download, err := store.PresignGet(c.Request.Context(), session.ObjectKey)
 			if err != nil {
@@ -145,14 +155,26 @@ func FetchChatSyncSessions(c *gin.Context) {
 			item.Download = &download
 		default:
 			content, err := readChatSyncObject(c.Request.Context(), store, session.ObjectKey)
-			if err != nil {
-				common.ApiErrorStatus(c, http.StatusBadGateway, common.NewMessage("Cloud storage is unavailable. Try again later."))
-				return
+			switch {
+			case errors.Is(err, objectstore.ErrTooLarge):
+				item.Status = chatSyncTooLarge
+			case err != nil:
+				item.Status = chatSyncUnavailable
+				unavailable++
+			default:
+				item.Content = &content
 			}
-			item.Content = &content
 		}
 		item.ChatSyncSession.Content = ""
 		items = append(items, item)
+	}
+	if unavailable > 0 && unavailable == len(items) {
+		status := http.StatusBadGateway
+		if store == nil {
+			status = http.StatusServiceUnavailable
+		}
+		common.ApiErrorStatus(c, status, common.NewMessage("Cloud storage is unavailable. Try again later."))
+		return
 	}
 	common.ApiSuccess(c, gin.H{"sessions": items})
 }
@@ -175,6 +197,7 @@ func IntentChatSyncSessions(c *gin.Context) {
 			SessionId    string `json:"session_id"`
 			ObjectSha256 string `json:"object_sha256"`
 			ObjectSize   int64  `json:"object_size"`
+			OriginalSize int64  `json:"original_size"`
 		} `json:"sessions"`
 	}
 	if !decodeChatSyncRequest(c, 64<<10, &request) {
@@ -186,7 +209,7 @@ func IntentChatSyncSessions(c *gin.Context) {
 	}
 	ids := make([]string, 0, len(request.Sessions))
 	for _, session := range request.Sessions {
-		if !chatSyncSessionIDPattern.MatchString(session.SessionId) || !chatSyncSHA256Pattern.MatchString(session.ObjectSha256) || session.ObjectSize <= 0 {
+		if !chatSyncSessionIDPattern.MatchString(session.SessionId) || !chatSyncSHA256Pattern.MatchString(session.ObjectSha256) || session.ObjectSize <= 0 || session.OriginalSize < 0 {
 			common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid chat session"))
 			return
 		}
@@ -212,7 +235,7 @@ func IntentChatSyncSessions(c *gin.Context) {
 		logical := objectstore.SyncSessionKey(identity.UserID, session.SessionId, session.ObjectSha256)
 		generation, exists := objectstore.Generation(existing[session.SessionId], logical)
 		switch {
-		case session.ObjectSize > operation_setting.ChatSyncMaxSessionBytes:
+		case session.ObjectSize > chatSyncObjectLimit || session.OriginalSize > operation_setting.ChatSyncMaxSessionBytes:
 			intents = append(intents, intent{SessionId: session.SessionId, Status: chatSyncTooLarge})
 		case exists:
 			intents = append(intents, intent{SessionId: session.SessionId, Status: chatSyncIntentExists, Generation: generation})
@@ -272,7 +295,7 @@ func UploadChatSyncSessions(c *gin.Context) {
 		direct := write.Content == "" && write.ObjectSha256 != ""
 		valid := chatSyncSessionIDPattern.MatchString(write.SessionId) && write.MessageCount >= 0
 		if direct {
-			valid = valid && chatSyncSHA256Pattern.MatchString(write.ObjectSha256) && chatSyncSHA256Pattern.MatchString(write.ContentHash) && write.ObjectSize > 0
+			valid = valid && chatSyncSHA256Pattern.MatchString(write.ObjectSha256) && chatSyncSHA256Pattern.MatchString(write.ContentHash) && write.ObjectSize > 0 && write.OriginalSize >= 0
 		} else {
 			valid = valid && write.Content != ""
 		}
@@ -281,7 +304,7 @@ func UploadChatSyncSessions(c *gin.Context) {
 			return
 		}
 		write.Name = truncateChatSyncText(write.Name, 200)
-		if len(write.Content) > operation_setting.ChatSyncMaxSessionBytes || write.ObjectSize > operation_setting.ChatSyncMaxSessionBytes {
+		if len(write.Content) > operation_setting.ChatSyncMaxSessionBytes || write.ObjectSize > chatSyncObjectLimit || write.OriginalSize > operation_setting.ChatSyncMaxSessionBytes {
 			results = append(results, model.ChatSyncResult{SessionId: write.SessionId, Status: chatSyncTooLarge})
 			continue
 		}
@@ -293,33 +316,16 @@ func UploadChatSyncSessions(c *gin.Context) {
 		var object *model.ChatSyncObject
 		switch {
 		case direct:
-			logical := objectstore.SyncSessionKey(identity.UserID, write.SessionId, write.ObjectSha256)
-			keys, err := model.GetChatSyncSessionKeys(identity.UserID, []string{write.SessionId})
-			if err != nil {
-				common.ApiError(c, err)
-				return
-			}
-			key := keys[write.SessionId]
-			object = &model.ChatSyncObject{Size: write.ObjectSize}
-			if _, ok := objectstore.Generation(key, logical); !ok {
-				pending, err := model.PendingObjectUpload(identity.UserID, model.ObjectUploadSyncSession, logical, write.ObjectSha256, write.ObjectSize, write.Generation)
-				if errors.Is(err, model.ErrObjectUploadMissing) {
-					results = append(results, model.ChatSyncResult{SessionId: write.SessionId, Status: chatSyncMissing})
-					continue
-				}
-				if err != nil {
-					common.ApiError(c, err)
-					return
-				}
-				key, object.UploadID = pending.ObjectKey, pending.Id
-			}
-			object.Key = key
-			err = store.Verify(c.Request.Context(), key, write.ObjectSize, write.ObjectSha256)
-			if errors.Is(err, objectstore.ErrNotFound) {
+			var err error
+			object, err = verifyChatSyncUpload(c.Request.Context(), store, identity.UserID, write)
+			switch {
+			case errors.Is(err, objectstore.ErrTooLarge):
+				results = append(results, model.ChatSyncResult{SessionId: write.SessionId, Status: chatSyncTooLarge})
+				continue
+			case errors.Is(err, model.ErrObjectUploadMissing), errors.Is(err, objectstore.ErrNotFound):
 				results = append(results, model.ChatSyncResult{SessionId: write.SessionId, Status: chatSyncMissing})
 				continue
-			}
-			if err != nil {
+			case err != nil:
 				common.ApiErrorStatus(c, http.StatusBadGateway, common.NewMessage("Cloud storage is unavailable. Try again later."))
 				return
 			}
@@ -439,10 +445,50 @@ func chargeObjectTransfer(c *gin.Context, userID int, direction objectstore.Dire
 	return true
 }
 
+// HEAD describes the gzip object only. Validate the actual byte count and
+// content hash in a single bounded read before publishing its metadata.
+func verifyChatSyncUpload(ctx context.Context, store *objectstore.Store, userID int, write model.ChatSyncWrite) (*model.ChatSyncObject, error) {
+	logical := objectstore.SyncSessionKey(userID, write.SessionId, write.ObjectSha256)
+	keys, err := model.GetChatSyncSessionKeys(userID, []string{write.SessionId})
+	if err != nil {
+		return nil, err
+	}
+	object := &model.ChatSyncObject{Key: keys[write.SessionId], Size: write.ObjectSize}
+	if _, ok := objectstore.Generation(object.Key, logical); !ok {
+		pending, err := model.PendingObjectUpload(userID, model.ObjectUploadSyncSession, logical, write.ObjectSha256, write.ObjectSize, write.Generation)
+		if err != nil {
+			return nil, err
+		}
+		object.Key, object.UploadID = pending.ObjectKey, pending.Id
+	}
+	data, err := store.Get(ctx, object.Key, chatSyncObjectLimit)
+	if err != nil {
+		return nil, err
+	}
+	sum := sha256.Sum256(data)
+	if int64(len(data)) != write.ObjectSize || hex.EncodeToString(sum[:]) != write.ObjectSha256 {
+		return nil, model.ErrObjectUploadMissing
+	}
+	reader, err := gzip.NewReader(bytes.NewReader(data))
+	if err != nil {
+		return nil, model.ErrObjectUploadMissing
+	}
+	defer reader.Close()
+	digest := sha256.New()
+	size, err := io.Copy(digest, io.LimitReader(reader, operation_setting.ChatSyncMaxSessionBytes+1))
+	if size > operation_setting.ChatSyncMaxSessionBytes {
+		return nil, objectstore.ErrTooLarge
+	}
+	if err != nil || size == 0 || (write.OriginalSize != 0 && write.OriginalSize != size) || hex.EncodeToString(digest.Sum(nil)) != write.ContentHash {
+		return nil, model.ErrObjectUploadMissing
+	}
+	return object, nil
+}
+
 // readChatSyncObject reads a session's content from the bucket for a client
 // that cannot download it itself.
 func readChatSyncObject(ctx context.Context, store *objectstore.Store, key string) (string, error) {
-	data, err := store.Get(ctx, key, operation_setting.ChatSyncMaxSessionBytes)
+	data, err := store.Get(ctx, key, chatSyncObjectLimit)
 	if err != nil {
 		return "", err
 	}
@@ -451,11 +497,11 @@ func readChatSyncObject(ctx context.Context, store *objectstore.Store, key strin
 		return "", err
 	}
 	defer reader.Close()
-	content, err := io.ReadAll(io.LimitReader(reader, operation_setting.ChatSyncMaxSessionBytes+1))
+	content, err := io.ReadAll(io.LimitReader(reader, chatSyncLegacyReadLimit+1))
 	if err != nil {
 		return "", err
 	}
-	if len(content) > operation_setting.ChatSyncMaxSessionBytes {
+	if len(content) > chatSyncLegacyReadLimit {
 		return "", objectstore.ErrTooLarge
 	}
 	return string(content), nil

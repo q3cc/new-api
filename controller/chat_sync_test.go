@@ -209,6 +209,7 @@ func (b *fakeBucket) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
+		w.Header().Set("Content-Encoding", "gzip")
 		w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 		w.Header().Set("Last-Modified", b.modified[key].UTC().Format(http.TimeFormat))
 		if r.Method == http.MethodGet {
@@ -278,6 +279,7 @@ func sendSigned(t *testing.T, signed map[string]any, body []byte) (int, []byte) 
 			}
 		}
 	}
+	request.Header.Set("Accept-Encoding", "identity")
 	response, err := http.DefaultClient.Do(request)
 	require.NoError(t, err)
 	defer response.Body.Close()
@@ -509,5 +511,66 @@ func TestChatSyncExpiredIntentCannotReplaceNewUpload(t *testing.T) {
 		status, body := env.do(t, http.MethodPost, "/api/user/chat-sessions/fetch", env.userJWT, map[string]any{"session_ids": []string{"retry"}})
 		require.Equal(t, http.StatusOK, status, body)
 		assert.Equal(t, "same", body["data"].(map[string]any)["sessions"].([]any)[0].(map[string]any)["content"])
+	})
+}
+
+func TestChatSyncDirectSizeAndContent(t *testing.T) {
+	runClientDeviceDialects(t, func(t *testing.T, env *clientDeviceTestEnv) {
+		useFakeBucket(t)
+		content := strings.Repeat("é", operation_setting.ChatSyncMaxSessionBytes/2)
+		data, sha := gzipText(t, content)
+		write := map[string]any{"session_id": "boundary", "object_sha256": sha, "object_size": len(data), "content_hash": chatSyncHash(content), "original_size": len(content) + 1}
+		intent := func() map[string]any {
+			status, resp := env.do(t, http.MethodPost, "/api/user/chat-sessions/intent", env.userJWT, map[string]any{"sessions": []any{write}})
+			require.Equal(t, http.StatusOK, status, resp)
+			return resp["data"].(map[string]any)["sessions"].([]any)[0].(map[string]any)
+		}
+		assert.Equal(t, chatSyncTooLarge, intent()["status"])
+		write["original_size"] = len(content)
+		signed := intent()
+		code, _ := sendSigned(t, signed["upload"].(map[string]any), data)
+		require.Equal(t, http.StatusOK, code)
+		write["generation"] = signed["generation"]
+		commit := func() any { return env.upload(t, env.userJWT, "Phone", write)["boundary"]["status"] }
+		write["original_size"] = 1
+		assert.Equal(t, chatSyncMissing, commit())
+		write["original_size"] = len(content)
+		write["content_hash"] = chatSyncHash("different")
+		assert.Equal(t, chatSyncMissing, commit())
+		write["content_hash"] = chatSyncHash(content)
+		require.Equal(t, model.ChatSyncSaved, commit())
+		rows, err := model.GetChatSyncSessions(env.userID, []string{"boundary"})
+		require.NoError(t, err)
+		require.Len(t, rows, 1)
+		assert.EqualValues(t, len(data), rows[0].Size)
+	})
+}
+
+func TestChatSyncLegacyOversizeAndMissingBatch(t *testing.T) {
+	runClientDeviceDialects(t, func(t *testing.T, env *clientDeviceTestEnv) {
+		bucket := useFakeBucket(t)
+		content := strings.Repeat("x", operation_setting.ChatSyncMaxSessionBytes+1)
+		data, sha := gzipText(t, content)
+		key := objectstore.SyncSessionKey(env.userID, "legacy", sha)
+		bucket.mu.Lock()
+		bucket.objects[key] = data
+		bucket.modified[key] = time.Now()
+		bucket.mu.Unlock()
+		require.NoError(t, model.DB.Create(&model.ChatSyncSession{UserId: env.userID, SessionId: "legacy", Storage: model.StorageObject, ObjectKey: key, Size: int64(len(data)), ContentHash: chatSyncHash(content)}).Error)
+		require.NoError(t, model.DB.Create(&model.ChatSyncSession{UserId: env.userID, SessionId: "gone", Storage: model.StorageObject, ObjectKey: objectstore.SyncSessionKey(env.userID, "gone", sha), Size: int64(len(data)), ContentHash: chatSyncHash(content)}).Error)
+		require.Equal(t, model.ChatSyncSaved, env.upload(t, env.userJWT, "Phone", chatSession("ok", "intact", ""))["ok"]["status"])
+		status, resp := env.do(t, http.MethodPost, "/api/user/chat-sessions/fetch", env.userJWT, map[string]any{"session_ids": []string{"legacy", "gone", "ok"}})
+		require.Equal(t, http.StatusOK, status)
+		items := resp["data"].(map[string]any)["sessions"].([]any)
+		require.Len(t, items, 3)
+		byID := map[string]map[string]any{}
+		for _, v := range items {
+			item := v.(map[string]any)
+			byID[item["session_id"].(string)] = item
+		}
+		assert.Equal(t, chatSyncHash(content), chatSyncHash(byID["legacy"]["content"].(string)))
+		assert.Equal(t, "intact", byID["ok"]["content"])
+		assert.Equal(t, "unavailable", byID["gone"]["status"])
+		assert.NotContains(t, byID["gone"], "content")
 	})
 }
