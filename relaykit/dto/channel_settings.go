@@ -17,6 +17,7 @@ type ChannelSettings struct {
 	TaskPluginKey             string                        `json:"task_plugin_key,omitempty"`
 	ForceFormat               bool                          `json:"force_format,omitempty"`
 	ThinkingToContent         bool                          `json:"thinking_to_content,omitempty"`
+	ThinkTagToReasoning       bool                          `json:"think_tag_to_reasoning,omitempty"`
 	Proxy                     string                        `json:"proxy"`
 	PassThroughBodyEnabled    bool                          `json:"pass_through_body_enabled,omitempty"`
 	ResponsesWebSocketEnabled bool                          `json:"responses_websocket_enabled,omitempty"`

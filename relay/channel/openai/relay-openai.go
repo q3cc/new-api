@@ -127,6 +127,10 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 	var streamErr *types.NewAPIError
 	var hasChoices bool
 	unfinishedChoices := make(map[int]struct{})
+	var thinkTags *thinkTagStream
+	if info.ChannelSetting.ThinkTagToReasoning {
+		thinkTags = newThinkTagStream()
+	}
 
 	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
 		if lastStreamData != "" {
@@ -163,6 +167,17 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 				} else {
 					unfinishedChoices[choice.Index] = struct{}{}
 				}
+			}
+			// Rewritten on arrival, so every relay format and the usage
+			// fallback see the reasoning where the client will.
+			if thinkTags != nil {
+				rewritten, err := thinkTags.rewrite(data, &envelope.ChatCompletionsStreamResponse)
+				if err != nil {
+					streamErr = chatStreamFailure(c, info, i18n.MsgRelayStreamInvalid, types.ErrorCodeBadResponseBody)
+					sr.Stop(errors.New("invalid stream response"))
+					return
+				}
+				data = rewritten
 			}
 			if lastStreamData != "" {
 				secondLastStreamData = lastStreamData
@@ -345,6 +360,12 @@ func OpenaiHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respo
 	}
 
 	info.ObserveResponseModel(simpleResponse.Model)
+	if info.ChannelSetting.ThinkTagToReasoning {
+		responseBody, err = moveThinkTagReasoning(responseBody, &simpleResponse)
+		if err != nil {
+			return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
+		}
+	}
 	for _, choice := range simpleResponse.Choices {
 		if choice.FinishReason == constant.FinishReasonContentFilter {
 			info.PerformanceBusinessRejection = true

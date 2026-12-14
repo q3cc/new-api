@@ -338,6 +338,7 @@ const SENSITIVE_FORM_FIELDS = [
   'azure_responses_version',
   'force_format',
   'thinking_to_content',
+  'think_tag_to_reasoning',
   'proxy',
   'http_protocol',
   'http2_connection_shards',
@@ -2073,27 +2074,52 @@ export function ChannelMutateDrawer({
   )
 
   const thinkingFields = (
-    <FormField
-      control={form.control}
-      name='thinking_to_content'
-      render={({ field }) => (
-        <FormItem className='flex items-center justify-between px-4 py-3'>
-          <div className='space-y-0.5'>
-            <FormLabel>{t('Thinking to Content')}</FormLabel>
-            <FormDescription>
-              {t('Convert reasoning_content to <think> tag in content')}
-            </FormDescription>
-          </div>
-          <FormControl>
-            <Switch
-              disabled={sensitiveLocked}
-              checked={field.value}
-              onCheckedChange={field.onChange}
-            />
-          </FormControl>
-        </FormItem>
-      )}
-    />
+    <>
+      <FormField
+        control={form.control}
+        name='thinking_to_content'
+        render={({ field }) => (
+          <FormItem className='flex items-center justify-between px-4 py-3'>
+            <div className='space-y-0.5'>
+              <FormLabel>{t('Thinking to Content')}</FormLabel>
+              <FormDescription>
+                {t('Convert reasoning_content to <think> tag in content')}
+              </FormDescription>
+            </div>
+            <FormControl>
+              <Switch
+                disabled={sensitiveLocked}
+                checked={field.value}
+                onCheckedChange={field.onChange}
+              />
+            </FormControl>
+          </FormItem>
+        )}
+      />
+      <FormField
+        control={form.control}
+        name='think_tag_to_reasoning'
+        render={({ field }) => (
+          <FormItem className='flex items-center justify-between px-4 py-3'>
+            <div className='space-y-0.5'>
+              <FormLabel>{t('Think Tag to Reasoning')}</FormLabel>
+              <FormDescription>
+                {t(
+                  'Move content before </think> to reasoning_content; replies whose upstream already returns reasoning_content pass through'
+                )}
+              </FormDescription>
+            </div>
+            <FormControl>
+              <Switch
+                disabled={sensitiveLocked}
+                checked={field.value}
+                onCheckedChange={field.onChange}
+              />
+            </FormControl>
+          </FormItem>
+        )}
+      />
+    </>
   )
 
   const taskPollingFields = (

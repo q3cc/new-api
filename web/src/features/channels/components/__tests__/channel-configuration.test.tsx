@@ -1749,6 +1749,46 @@ test('request processing configuration does not mark the network category as con
   ).not.toHaveAccessibleName(/Configured/)
 })
 
+test('switching on think tag to reasoning marks request processing configured and saves it in the channel setting', async () => {
+  const put = vi
+    .spyOn(api, 'put')
+    .mockResolvedValue({ data: { success: true } })
+  const user = userEvent.setup()
+  render(<ConfigurationHarness currentRow={editingChannel} />)
+  await screen.findByDisplayValue('Existing channel')
+  await user.click(screen.getByRole('tab', { name: /Request & Response/ }))
+  const processing = screen.getByRole('group', { name: 'Request processing' })
+  const toggle = screen.getByRole('switch', { name: 'Think Tag to Reasoning' })
+  expect(toggle).not.toBeChecked()
+  expect(
+    within(processing).queryByRole('img', { name: 'Configured' })
+  ).not.toBeInTheDocument()
+
+  await user.click(toggle)
+  expect(
+    within(processing).getByRole('img', { name: 'Configured' })
+  ).toBeVisible()
+  await user.click(screen.getByRole('button', { name: 'Update Channel' }))
+
+  await waitFor(() => expect(put).toHaveBeenCalled())
+  const payload = put.mock.calls[0]?.[1] as { setting: string }
+  expect(JSON.parse(payload.setting).think_tag_to_reasoning).toBe(true)
+})
+
+test('a saved think tag to reasoning setting loads the switch on', async () => {
+  editingChannel = {
+    ...editingChannel,
+    setting: '{"think_tag_to_reasoning":true}',
+  }
+  const user = userEvent.setup()
+  render(<ConfigurationHarness currentRow={editingChannel} />)
+  await screen.findByDisplayValue('Existing channel')
+  await user.click(screen.getByRole('tab', { name: /Request & Response/ }))
+  expect(
+    screen.getByRole('switch', { name: 'Think Tag to Reasoning' })
+  ).toBeChecked()
+})
+
 test.each([1, 57, 58, 59, 60])(
   'provider %s marks a saved Responses WebSocket setting in Request & Response and clears the mark when disabled',
   async (type) => {
