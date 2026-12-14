@@ -437,6 +437,10 @@ func testPlaygroundPatch(t *testing.T) {
 	replay, err := PatchPlaygroundConversation(40, row.Id, patch)
 	require.NoError(t, err)
 	assert.Equal(t, patched.Revision, replay.Revision, "the same operation is applied once")
+	changed := patch
+	changed.Patch = map[string]json.RawMessage{"draft": json.RawMessage(`"different draft"`)}
+	_, err = PatchPlaygroundConversation(40, row.Id, changed)
+	require.ErrorIs(t, err, ErrPlaygroundConflict, "a replay cannot change the operation's content")
 	_, err = PatchPlaygroundConversation(40, row.Id, PlaygroundPatch{OperationId: "patch-stale-0001", Revision: row.Revision, Patch: map[string]json.RawMessage{"draft": json.RawMessage(`"stale"`)}})
 	require.ErrorIs(t, err, ErrPlaygroundConflict)
 	_, err = PatchPlaygroundConversation(41, row.Id, PlaygroundPatch{OperationId: "patch-other-user", Revision: patched.Revision, Patch: map[string]json.RawMessage{"draft": json.RawMessage(`"mine"`)}})

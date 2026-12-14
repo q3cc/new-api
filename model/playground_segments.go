@@ -131,11 +131,16 @@ func (row *PlaygroundConversation) segments() ([]PlaygroundSegment, error) {
 // splitPlaygroundMessages cuts messages into JSON arrays of about
 // PlaygroundSegmentTarget bytes; a larger message makes a segment of its own.
 // The web client cuts the same way, so both name unchanged runs alike.
-func splitPlaygroundMessages(messages []json.RawMessage) [][]byte {
+// On a replay, layout can supply a previous writer's segment boundaries.
+func splitPlaygroundMessages(messages []json.RawMessage, layout []PlaygroundSegment) [][]byte {
 	var parts [][]byte
 	var current bytes.Buffer
 	for _, message := range messages {
-		if current.Len() > 0 && current.Len()+1+len(message)+1 > PlaygroundSegmentTarget {
+		target := PlaygroundSegmentTarget
+		if len(parts) < len(layout) {
+			target = int(layout[len(parts)].Bytes)
+		}
+		if current.Len() > 0 && current.Len()+1+len(message)+1 > target {
 			current.WriteByte(']')
 			parts = append(parts, bytes.Clone(current.Bytes()))
 			current.Reset()
@@ -213,7 +218,7 @@ func playgroundObjectColumns(store *objectstore.Store, userId int, conversationI
 	ctx, cancel := playgroundObjectContext()
 	defer cancel()
 	segments := []PlaygroundSegment{}
-	for _, raw := range splitPlaygroundMessages(messages) {
+	for _, raw := range splitPlaygroundMessages(messages, nil) {
 		hash := sha256.Sum256(raw)
 		if segment, ok := known[hex.EncodeToString(hash[:])]; ok {
 			segments = append(segments, segment)

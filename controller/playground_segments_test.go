@@ -143,6 +143,15 @@ func TestPlaygroundObjectStorage(t *testing.T) {
 		status, _ = commit(id, 1, "commit-operation-0002", firstSegment, tail)
 		assert.Equal(t, http.StatusOK, status, "a replayed commit succeeds")
 		assert.Equal(t, []string{"m1", "m2", "m3"}, playgroundTestMessages(t, get(id, "")))
+		// Replay across a lost response, this time with a whole document
+		// and a different segment boundary from the original manifest.
+		replay := map[string]any{"operation_id": "commit-operation-0002", "revision": 1, "title": "Notes", "document": playgroundTestDocument(first, second, third)}
+		status, response = env.do(t, http.MethodPut, fmt.Sprintf("%s/%d", path, id), env.userJWT, replay)
+		require.Equal(t, http.StatusOK, status, response)
+		assert.EqualValues(t, 2, response["data"].(map[string]any)["revision"])
+		replay["document"] = playgroundTestDocument(first, third, second)
+		status, _ = env.do(t, http.MethodPut, fmt.Sprintf("%s/%d", path, id), env.userJWT, replay)
+		assert.Equal(t, http.StatusConflict, status)
 
 		// A segment uploaded too long ago is no longer taken: the cleanup
 		// may already be removing it.
@@ -222,7 +231,8 @@ func TestPlaygroundRetryAcrossStorageFormats(t *testing.T) {
 		require.Equal(t, http.StatusOK, status, body)
 		id := int64(body["data"].(map[string]any)["id"].(float64))
 		path += fmt.Sprintf("/%d", id)
-		doc := playgroundTestDocument(playgroundTestMessage("m1", "hello"))
+		one, two := playgroundTestMessage("m1", "hello"), playgroundTestMessage("m2", "world")
+		doc := playgroundTestDocument(one, two)
 		write := map[string]any{"operation_id": "save-conversation-review", "revision": 1, "title": "Notes", "document": doc}
 		status, body = env.do(t, http.MethodPut, path, env.userJWT, write)
 		require.Equal(t, http.StatusOK, status, body)
@@ -234,6 +244,28 @@ func TestPlaygroundRetryAcrossStorageFormats(t *testing.T) {
 		status, body = env.do(t, http.MethodPut, path, env.userJWT, write)
 		require.Equal(t, http.StatusOK, status, body)
 		assert.EqualValues(t, 2, body["data"].(map[string]any)["revision"])
+		// Different upload details do not alter the logical message list.
+		segments[0].Generation = ""
+		segments[0].Sha256 = strings.Repeat("c", 64)
+		segments[0].Size++
+		status, body = env.do(t, http.MethodPut, path, env.userJWT, write)
+		require.Equal(t, http.StatusOK, status, body)
+		// The same messages can also be retried in two smaller parts.
+		a, _ := playgroundTestSegment(t, one)
+		b, _ := playgroundTestSegment(t, two)
+		write["segments"] = []any{a, b}
+		status, body = env.do(t, http.MethodPut, path, env.userJWT, write)
+		require.Equal(t, http.StatusOK, status, body)
+		write["segments"] = []any{b, a}
+		status, _ = env.do(t, http.MethodPut, path, env.userJWT, write)
+		require.Equal(t, http.StatusConflict, status)
+		write["segments"] = segments
+		altered := playgroundTestDocument()
+		altered["draft"] = "new draft"
+		write["document"] = altered
+		status, _ = env.do(t, http.MethodPut, path, env.userJWT, write)
+		assert.Equal(t, http.StatusConflict, status)
+		write["document"] = playgroundTestDocument()
 		write["title"] = "Other title"
 		status, _ = env.do(t, http.MethodPut, path, env.userJWT, write)
 		assert.Equal(t, http.StatusConflict, status)

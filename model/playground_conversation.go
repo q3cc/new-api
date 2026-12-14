@@ -256,6 +256,38 @@ func playgroundWriteHash(write PlaygroundWrite) string {
 	return hex.EncodeToString(value[:])
 }
 
+// playgroundSaveHash identifies an edit by title, non-message fields and
+// ordered uncompressed message hashes. A whole-document fallback uses the
+// same boundaries as the browser. Compression and upload generations can
+// change across attempts. Creation receipts keep their original byte hashes.
+func playgroundSaveHash(write PlaygroundWrite, layout []PlaygroundSegment) (string, error) {
+	fields, messages, err := splitPlaygroundDocument(write.Document)
+	if err != nil {
+		return "", err
+	}
+	hashes := make([]string, 0, len(write.Segments))
+	if write.Segments != nil {
+		for _, segment := range write.Segments {
+			hashes = append(hashes, segment.Hash)
+		}
+	} else {
+		for _, raw := range splitPlaygroundMessages(messages, layout) {
+			sum := sha256.Sum256(raw)
+			hashes = append(hashes, hex.EncodeToString(sum[:]))
+		}
+	}
+	data, err := common.Marshal(struct {
+		Title    string
+		Fields   map[string]json.RawMessage
+		Messages []string
+	}{write.Title, fields, hashes})
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:]), nil
+}
+
 // GetPlaygroundConversation opens a conversation: it records the opening and
 // stores an archived document uncompressed again. With segments a
 // conversation kept in the bucket comes as its segment list, for the client
@@ -404,7 +436,10 @@ func SavePlaygroundConversation(userId int, id int64, write PlaygroundWrite) (*P
 	if err := write.Validate(); err != nil {
 		return nil, err
 	}
-	hash := playgroundWriteHash(write)
+	hash, err := playgroundSaveHash(write, nil)
+	if err != nil {
+		return nil, err
+	}
 	var current PlaygroundConversation
 	if err := playgroundDB().Select("id", "user_id", "revision", "last_operation", "storage", "segments").Where("user_id = ? AND id = ?", userId, id).First(&current).Error; err != nil {
 		return nil, err
@@ -414,7 +449,6 @@ func SavePlaygroundConversation(userId int, id int64, write PlaygroundWrite) (*P
 	}
 	var columns map[string]any
 	var uploadIDs []int
-	var err error
 	if write.Segments != nil {
 		columns, uploadIDs, err = playgroundCommittedColumns(&current, write.Document, write.Segments)
 	} else {
@@ -426,7 +460,7 @@ func SavePlaygroundConversation(userId int, id int64, write PlaygroundWrite) (*P
 	now := time.Now().UnixMilli()
 	columns["title"], columns["revision"], columns["last_operation"], columns["last_hash"], columns["update_time"] = write.Title, write.Revision+1, write.OperationId, hash, now
 	var updated bool
-	err = playgroundDB().Transaction(func(tx *gorm.DB) error {
+	update := func(tx *gorm.DB) error {
 		result := tx.Model(&PlaygroundConversation{}).Where("user_id = ? AND id = ? AND revision = ? AND last_operation <> ?", userId, id, write.Revision, write.OperationId).Updates(columns)
 		if result.Error != nil || result.RowsAffected != 1 {
 			return result.Error
@@ -436,7 +470,14 @@ func SavePlaygroundConversation(userId int, id int64, write PlaygroundWrite) (*P
 			return err
 		}
 		return consumeObjectUploads(tx, uploadIDs)
-	})
+	}
+	// Only multi-table writes need an outer transaction. Ordinary saves
+	// keep the single-statement compare-and-swap commit boundary.
+	if len(uploadIDs) > 0 || (current.Storage == StorageObject && columns["storage"] == StorageDatabase) {
+		err = playgroundDB().Transaction(update)
+	} else {
+		err = update(playgroundDB())
+	}
 	if errors.Is(err, ErrObjectUploadMissing) {
 		return nil, ErrPlaygroundSegmentMissing
 	}
@@ -465,7 +506,46 @@ func playgroundUnchangedSave(userId int, id int64, write PlaygroundWrite, hash s
 	if err != nil {
 		return nil, err
 	}
-	if row.LastOperation != write.OperationId || row.LastHash != hash {
+	if row.LastOperation != write.OperationId || row.Revision != write.Revision+1 || row.Title != write.Title {
+		return nil, ErrPlaygroundConflict
+	}
+	if row.LastHash == hash || row.LastHash == playgroundWriteHash(write) {
+		return row, nil
+	}
+
+	// Older writers may have chosen different boundaries. Only on a retry
+	// of the same operation, compare against the stored logical document.
+	var stored PlaygroundConversation
+	if err := playgroundDB().Where("id = ? AND user_id = ?", id, userId).First(&stored).Error; err != nil {
+		return nil, err
+	}
+	if stored.Revision != row.Revision {
+		return nil, ErrPlaygroundConflict
+	}
+	actual := PlaygroundWrite{Title: stored.Title}
+	if stored.Storage == StorageObject && write.Segments == nil {
+		// Compare the submitted messages at the stored boundaries locally.
+		// No download is needed when a direct PUT falls back to a whole one.
+		actual.Segments, err = stored.segments()
+		if err != nil {
+			return nil, err
+		}
+		actual.Document, err = stored.manifestDocument()
+		if err != nil {
+			return nil, err
+		}
+		hash, err = playgroundSaveHash(write, actual.Segments)
+	} else {
+		actual.Document, err = stored.document()
+	}
+	if err != nil {
+		return nil, err
+	}
+	previous, err := playgroundSaveHash(actual, write.Segments)
+	if err != nil {
+		return nil, err
+	}
+	if previous != hash {
 		return nil, ErrPlaygroundConflict
 	}
 	return row, nil
@@ -514,11 +594,8 @@ func PatchPlaygroundConversation(userId int, id int64, patch PlaygroundPatch) (*
 		if err != nil {
 			return err
 		}
-		if current.LastOperation == patch.OperationId {
-			saved = &PlaygroundConversationDetail{PlaygroundConversation: current, Document: document}
-			return nil
-		}
-		if current.Revision != patch.Revision {
+		replay := current.LastOperation == patch.OperationId
+		if (replay && current.Revision != patch.Revision+1) || (!replay && current.Revision != patch.Revision) {
 			return ErrPlaygroundConflict
 		}
 		fields := map[string]json.RawMessage{}
@@ -554,7 +631,22 @@ func PatchPlaygroundConversation(userId int, id int64, patch PlaygroundPatch) (*
 		if err := write.Validate(); err != nil {
 			return err
 		}
-		hash := playgroundWriteHash(write)
+		hash, err := playgroundSaveHash(write, nil)
+		if err != nil {
+			return err
+		}
+		if replay {
+			// Reapplying a keep/append patch to its own result is idempotent.
+			previous, err := playgroundSaveHash(PlaygroundWrite{Title: current.Title, Document: document}, nil)
+			if err != nil {
+				return err
+			}
+			if hash != previous {
+				return ErrPlaygroundConflict
+			}
+			saved = &PlaygroundConversationDetail{PlaygroundConversation: current, Document: document}
+			return nil
+		}
 		now := time.Now().UnixMilli()
 		columns, err := playgroundStoredColumns(&current, merged)
 		if err != nil {
