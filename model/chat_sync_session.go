@@ -130,6 +130,16 @@ func GetChatSyncSessionKeys(userID int, sessionIDs []string) (map[string]string,
 	return keys, err
 }
 
+// GetChatSyncStoredObject returns the object key and content hash of a
+// session the bucket holds, or a zero session when it holds none.
+func GetChatSyncStoredObject(userID int, sessionID string) (ChatSyncSession, error) {
+	var session ChatSyncSession
+	err := chatSyncDB().Select("object_key", "content_hash").
+		Where("user_id = ? AND session_id = ? AND storage = ?", userID, sessionID, StorageObject).
+		Limit(1).Find(&session).Error
+	return session, err
+}
+
 // ChatSyncUsage returns how many sessions and content bytes a user stores.
 func ChatSyncUsage(userID int) (sessions int64, bytes int64, err error) {
 	return ChatSyncUsageWithTx(chatSyncDB(), userID)

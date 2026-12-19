@@ -38,6 +38,9 @@ func playgroundError(c *gin.Context, err error) {
 	case errors.Is(err, model.ErrPlaygroundSegmentMissing):
 		common.ApiErrorStatus(c, http.StatusConflict, common.NewMessage(err.Error()), gin.H{"code": "SEGMENT_MISSING"})
 		return
+	case errors.Is(err, model.ErrPlaygroundTransferLimit):
+		objectTransferLimitResponse(c)
+		return
 	case errors.Is(err, model.ErrPlaygroundStorageUnavailable):
 		status, message = http.StatusServiceUnavailable, common.NewMessage(err.Error())
 	}
@@ -84,19 +87,7 @@ func ListPlaygroundConversations(c *gin.Context) {
 // bucket and counts against the user's daily download allowance.
 func GetPlaygroundConversation(c *gin.Context) {
 	id, _ := strconv.ParseInt(c.Param("id"), 10, 64)
-	userId := c.GetInt("id")
-	direct := c.Query("segments") == "1"
-	if !direct {
-		segments, err := model.GetPlaygroundSegments(userId, id)
-		if err != nil {
-			playgroundError(c, err)
-			return
-		}
-		if len(segments) > 0 && !chargePlaygroundSegments(c, userId, id, segments) {
-			return
-		}
-	}
-	row, err := model.GetPlaygroundConversation(userId, id, direct)
+	row, err := model.GetPlaygroundConversation(c.GetInt("id"), id, c.Query("segments") == "1")
 	if err != nil {
 		playgroundError(c, err)
 		return

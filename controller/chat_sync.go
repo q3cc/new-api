@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"io"
 	"net/http"
@@ -18,6 +20,7 @@ import (
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/gin-gonic/gin"
+	"github.com/samber/hot"
 )
 
 // A client moves sessions in batches: at most this many per request, and an
@@ -36,7 +39,7 @@ const (
 const chatSyncIntentSessions = 64
 
 // TooLarge and Missing are reported per session; the other outcomes come from
-// the model. Missing means the client committed an object it never uploaded.
+// the model. Missing asks the client to resend missing or mismatched content.
 const (
 	chatSyncTooLarge    = "too_large"
 	chatSyncMissing     = "missing"
@@ -289,6 +292,7 @@ func UploadChatSyncSessions(c *gin.Context) {
 	now := common.GetTimestamp()
 	store := objectstore.SyncStore()
 	results := make([]model.ChatSyncResult, 0, len(request.Sessions))
+	transferLimited := 0
 	for _, write := range request.Sessions {
 		direct := write.Content == "" && write.ObjectSha256 != ""
 		valid := chatSyncSessionIDPattern.MatchString(write.SessionId) && write.MessageCount >= 0
@@ -317,6 +321,14 @@ func UploadChatSyncSessions(c *gin.Context) {
 			var err error
 			object, err = verifyChatSyncUpload(c.Request.Context(), store, identity.UserID, write)
 			switch {
+			case errors.Is(err, errObjectTransferLimit):
+				// Keep the results of the other sessions in this batch.
+				results = append(results, model.ChatSyncResult{SessionId: write.SessionId, Status: model.ChatSyncLimited})
+				transferLimited++
+				continue
+			case errors.Is(err, objectstore.ErrTooLarge):
+				results = append(results, model.ChatSyncResult{SessionId: write.SessionId, Status: chatSyncTooLarge})
+				continue
 			case errors.Is(err, model.ErrObjectUploadMissing), errors.Is(err, objectstore.ErrNotFound):
 				results = append(results, model.ChatSyncResult{SessionId: write.SessionId, Status: chatSyncMissing})
 				continue
@@ -344,6 +356,10 @@ func UploadChatSyncSessions(c *gin.Context) {
 			return
 		}
 		results = append(results, result)
+	}
+	if transferLimited == len(results) {
+		objectTransferLimitResponse(c)
+		return
 	}
 	common.ApiSuccess(c, gin.H{"results": results})
 }
@@ -420,6 +436,12 @@ func truncateChatSyncText(value string, max int) string {
 	return value
 }
 
+var errObjectTransferLimit = errors.New("daily cloud transfer limit reached")
+
+func objectTransferLimitResponse(c *gin.Context) {
+	common.ApiErrorStatus(c, http.StatusTooManyRequests, common.NewMessage("Daily cloud transfer limit reached. Try again tomorrow."), gin.H{"code": "OBJECT_QUOTA_EXCEEDED"})
+}
+
 // chargeObjectTransfer counts signed objects against the user's daily
 // allowance, answering 429 when they do not fit.
 func chargeObjectTransfer(c *gin.Context, userID int, direction objectstore.Direction, charges []objectstore.ObjectCharge, store *objectstore.Store) bool {
@@ -434,26 +456,29 @@ func chargeObjectTransfer(c *gin.Context, userID int, direction objectstore.Dire
 		return false
 	}
 	if !charged {
-		common.ApiErrorStatus(c, http.StatusTooManyRequests, common.NewMessage("Daily cloud transfer limit reached. Try again tomorrow."), gin.H{"code": "OBJECT_QUOTA_EXCEEDED"})
+		objectTransferLimitResponse(c)
 		return false
 	}
 	return true
 }
 
-// verifyChatSyncUpload finds the object a client uploaded and checks its size
-// and checksum by HEAD. The content is not read back: bucket downloads are
-// billed, and only its owner ever reads it. A client that does not state the
-// original size sends the content itself, where the server can measure it.
+// The signed checksum binds each physical upload to immutable gzip bytes.
+// Keep only server-measured metadata so retries need a HEAD, not another
+// billable download. A cache miss always revalidates, including legacy rows.
+type chatSyncDigest struct {
+	size int64
+	hash string
+}
+
+var chatSyncDigests = hot.NewHotCache[string, chatSyncDigest](hot.LRU, 4096).WithTTL(time.Hour).Build()
+
 func verifyChatSyncUpload(ctx context.Context, store *objectstore.Store, userID int, write model.ChatSyncWrite) (*model.ChatSyncObject, error) {
-	if write.OriginalSize <= 0 {
-		return nil, model.ErrObjectUploadMissing
-	}
 	logical := objectstore.SyncSessionKey(userID, write.SessionId, write.ObjectSha256)
-	keys, err := model.GetChatSyncSessionKeys(userID, []string{write.SessionId})
+	stored, err := model.GetChatSyncStoredObject(userID, write.SessionId)
 	if err != nil {
 		return nil, err
 	}
-	object := &model.ChatSyncObject{Key: keys[write.SessionId], Size: write.ObjectSize}
+	object := &model.ChatSyncObject{Key: stored.ObjectKey, Size: write.ObjectSize}
 	if _, ok := objectstore.Generation(object.Key, logical); !ok {
 		pending, err := model.PendingObjectUpload(userID, model.ObjectUploadSyncSession, logical, write.ObjectSha256, write.ObjectSize, write.Generation)
 		if err != nil {
@@ -468,7 +493,62 @@ func verifyChatSyncUpload(ctx context.Context, store *objectstore.Store, userID 
 	if info.Size != write.ObjectSize || (info.ChecksumSHA256 != "" && info.ChecksumSHA256 != write.ObjectSha256) {
 		return nil, model.ErrObjectUploadMissing
 	}
+	// The committed object was verified when it was saved; a client that
+	// re-sends it changes at most the name and needs no download.
+	if object.UploadID == 0 && stored.ContentHash == write.ContentHash {
+		return object, nil
+	}
+
+	// Concurrent commits share one verification. Its GET is separate from
+	// the client's signed download, which may happen in the same TTL window.
+	digest, _, err := chatSyncDigests.GetWithLoaders(object.Key, func(_ []string) (map[string]chatSyncDigest, error) {
+		limit := int64(operation_setting.GetObjectStorageSetting().DailyDownloadMegabytesPerUser) << 20
+		charges := []objectstore.ObjectCharge{{Key: "verify/" + object.Key, Size: info.Size}}
+		charged, err := objectstore.Charge(ctx, userID, objectstore.Download, charges, limit, store.TTL())
+		if err != nil {
+			return nil, err
+		}
+		if !charged {
+			return nil, errObjectTransferLimit
+		}
+		data, err := store.Get(ctx, object.Key, chatSyncObjectLimit)
+		if err != nil {
+			return nil, err
+		}
+		sum := sha256.Sum256(data)
+		if int64(len(data)) != write.ObjectSize || hex.EncodeToString(sum[:]) != write.ObjectSha256 {
+			return nil, model.ErrObjectUploadMissing
+		}
+		return map[string]chatSyncDigest{object.Key: measureChatSyncContent(data)}, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if digest.size > operation_setting.ChatSyncMaxSessionBytes {
+		return nil, objectstore.ErrTooLarge
+	}
+	// Older direct clients omit original_size. The measured limit and
+	// content hash apply to them as well, without a second upload.
+	if digest.size == 0 || (write.OriginalSize != 0 && write.OriginalSize != digest.size) || digest.hash != write.ContentHash {
+		return nil, model.ErrObjectUploadMissing
+	}
 	return object, nil
+}
+
+// Read through the gzip trailer to check its checksum. A zero digest means
+// the upload was empty or malformed. Stop at the first byte over the limit.
+func measureChatSyncContent(data []byte) chatSyncDigest {
+	reader, err := gzip.NewReader(bytes.NewReader(data))
+	if err != nil {
+		return chatSyncDigest{}
+	}
+	defer reader.Close()
+	hash := sha256.New()
+	size, err := io.Copy(hash, io.LimitReader(reader, operation_setting.ChatSyncMaxSessionBytes+1))
+	if err != nil {
+		return chatSyncDigest{}
+	}
+	return chatSyncDigest{size: size, hash: hex.EncodeToString(hash.Sum(nil))}
 }
 
 // readChatSyncObject reads a session's content from the bucket for a client

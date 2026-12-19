@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -437,5 +438,227 @@ func TestPlaygroundPatchRetryKeepsMessageBytes(t *testing.T) {
 				}
 			}
 		}
+	})
+}
+
+func TestPlaygroundPatchReplayFromEscapedLegacyDocument(t *testing.T) {
+	runClientDeviceDialects(t, func(t *testing.T, env *clientDeviceTestEnv) {
+		useFakeBucket(t)
+		settings := operation_setting.GetObjectStorageSetting()
+		for _, enabled := range []bool{false, true} {
+			settings.PlaygroundEnabled = enabled
+			status, body := env.do(t, http.MethodPost, "/api/playground/conversations", env.userJWT, map[string]any{
+				"operation_id": fmt.Sprintf("create-legacy-patch-%t", enabled), "title": "Legacy", "document": playgroundTestDocument(),
+			})
+			require.Equal(t, http.StatusOK, status, body)
+			path := fmt.Sprintf("/api/playground/conversations/%d", int64(body["data"].(map[string]any)["id"].(float64)))
+			message := `{"key":"m1","from":"user","status":"complete","versions":[{"id":"v1","content":"a < b && c > d"}]}`
+			patch := `{"operation_id":"legacy-patch-operation","revision":1,"messages":{"keep":0,"append":[` + message + `]}}`
+			whole := `{"operation_id":"legacy-patch-operation","revision":1,"title":"Legacy","document":{"messages":[` + message + `],"config":{"model":"gpt-test"},"parameterEnabled":{},"draft":""}}`
+			// The old PATCH encoder persisted the HTML-escaped form.
+			escaped, err := common.Marshal(common.RawMessage(patch))
+			require.NoError(t, err)
+			require.Contains(t, string(escaped), `\u003c`)
+			send := func(method, raw string) int {
+				request := httptest.NewRequest(method, path, strings.NewReader(raw))
+				request.Header.Set("Authorization", "Bearer "+env.userJWT)
+				request.Header.Set("Content-Type", "application/json")
+				recorder := httptest.NewRecorder()
+				env.router.ServeHTTP(recorder, request)
+				return recorder.Code
+			}
+			require.Equal(t, http.StatusOK, send(http.MethodPatch, string(escaped)))
+			assert.Equal(t, http.StatusOK, send(http.MethodPatch, patch))
+			assert.Equal(t, http.StatusConflict, send(http.MethodPatch, strings.Replace(patch, "a < b", "a > b", 1)))
+			assert.Equal(t, http.StatusOK, send(http.MethodPut, whole))
+			assert.Equal(t, http.StatusConflict, send(http.MethodPut, strings.Replace(whole, "a < b", "a > b", 1)))
+		}
+	})
+}
+
+func TestPlaygroundAccountDeleteRepeatsPrefixCleanupAfterMigration(t *testing.T) {
+	runClientDeviceDialects(t, func(t *testing.T, env *clientDeviceTestEnv) {
+		require.NoError(t, model.DB.AutoMigrate(&model.ExternalIdentityClaim{}, &model.Token{}))
+		bucket := useFakeBucket(t)
+		settings := operation_setting.GetObjectStorageSetting()
+		settings.PlaygroundEnabled = false
+		status, body := env.do(t, http.MethodPost, "/api/playground/conversations", env.userJWT, map[string]any{
+			"operation_id": "create-before-account-delete", "title": "Old",
+			"document": playgroundTestDocument(playgroundTestMessage("m1", "old")),
+		})
+		require.Equal(t, http.StatusOK, status, body)
+		id := int64(body["data"].(map[string]any)["id"].(float64))
+
+		started := make(chan struct{})
+		startedPut := sync.OnceFunc(func() { close(started) })
+		release := make(chan struct{})
+		finish := sync.OnceFunc(func() { close(release) })
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPut {
+				startedPut()
+				<-release
+			}
+			bucket.ServeHTTP(w, r)
+		}))
+		defer server.Close()
+		defer finish()
+		settings.Endpoint = server.URL
+		settings.PlaygroundEnabled = true
+		store := objectstore.Current()
+		type moveResult struct {
+			moved bool
+			err   error
+		}
+		finished := make(chan moveResult, 1)
+		go func() {
+			moved, err := model.MovePlaygroundConversationToObjects(store, id)
+			finished <- moveResult{moved: moved, err: err}
+		}()
+		select {
+		case <-started:
+		case <-time.After(5 * time.Second):
+			t.Fatal("migration upload did not start")
+		}
+		_, err := (&model.User{Id: env.userID}).HardDelete()
+		require.NoError(t, err)
+		require.NoError(t, service.RunObjectDeletions(t.Context(), store, time.Now()))
+		finish()
+		result := <-finished
+		require.NoError(t, result.err)
+		require.False(t, result.moved)
+		require.Len(t, bucket.keys(), 1, "the in-flight upload completes after the immediate prefix cleanup")
+
+		// A second ordinary cleanup round must not consume the delayed task.
+		require.NoError(t, service.RunObjectDeletions(t.Context(), store, time.Now().Add(10*time.Minute)))
+		pending, err := model.PendingObjectDeletions()
+		require.NoError(t, err)
+		require.EqualValues(t, 1, pending)
+		future := time.Now().Add(2 * time.Hour)
+		require.NoError(t, service.RemoveExpiredObjectUploads(t.Context(), store, future))
+		require.NoError(t, service.RunObjectDeletions(t.Context(), store, future))
+		assert.Empty(t, bucket.keys(), "the delayed prefix cleanup removes objects uploaded after account deletion")
+		pending, err = model.PendingObjectDeletions()
+		require.NoError(t, err)
+		assert.Zero(t, pending)
+	})
+}
+
+// TestPlaygroundCommitVerifiesSegmentContents checks that a segment commit is
+// held to what the server reads from the bucket, not to what the client says.
+func TestPlaygroundCommitVerifiesSegmentContents(t *testing.T) {
+	runClientDeviceDialects(t, func(t *testing.T, env *clientDeviceTestEnv) {
+		useFakeBucket(t)
+		path := "/api/playground/conversations"
+		status, response := env.do(t, http.MethodPost, path, env.userJWT, map[string]any{
+			"operation_id": "verify-create-000001", "title": "Notes", "document": playgroundTestDocument(playgroundTestMessage("m1", "hello")),
+		})
+		require.Equal(t, http.StatusOK, status, response)
+		id := int64(response["data"].(map[string]any)["id"].(float64))
+		upload := func(segment map[string]any, packed []byte) {
+			status, response := env.do(t, http.MethodPost, fmt.Sprintf("%s/%d/segments/intent", path, id), env.userJWT, map[string]any{"segments": []any{segment}})
+			require.Equal(t, http.StatusOK, status, response)
+			signed := response["data"].(map[string]any)["segments"].([]any)[0].(map[string]any)["upload"].(map[string]any)
+			code, _ := sendSigned(t, signed, packed)
+			require.Equal(t, http.StatusOK, code)
+		}
+		commit := func(operation string, segment map[string]any) (int, map[string]any) {
+			return env.do(t, http.MethodPut, fmt.Sprintf("%s/%d?return=meta", path, id), env.userJWT, map[string]any{
+				"operation_id": operation, "revision": 1, "title": "Notes", "document": playgroundTestDocument(), "segments": []any{segment},
+			})
+		}
+
+		// A segment that understates its uncompressed size is refused, so
+		// the declared sizes bound what assembling the document reads.
+		understated, packed := playgroundTestSegment(t, playgroundTestMessage("m2", strings.Repeat("x", 4096)))
+		understated["bytes"] = 3
+		upload(understated, packed)
+		status, response = commit("verify-commit-000001", understated)
+		assert.Equal(t, http.StatusConflict, status, response)
+		assert.Equal(t, "SEGMENT_MISSING", response["code"])
+
+		// Messages inside a segment meet the same rules as a whole document.
+		invalid, packed := playgroundTestSegment(t, map[string]any{"key": "m3", "from": "robot", "status": "complete", "versions": []any{map[string]any{"id": "v", "content": "x"}}})
+		upload(invalid, packed)
+		status, response = commit("verify-commit-000002", invalid)
+		assert.Equal(t, http.StatusBadRequest, status, response)
+		duplicate, packed := playgroundTestSegment(t, playgroundTestMessage("m4", "a"), playgroundTestMessage("m4", "b"))
+		upload(duplicate, packed)
+		status, response = commit("verify-commit-000003", duplicate)
+		assert.Equal(t, http.StatusBadRequest, status, response)
+
+		// A retried commit reads the same objects again without spending
+		// more of the allowance on them.
+		valid, packed := playgroundTestSegment(t, playgroundTestMessage("m5", "fine"))
+		upload(valid, packed)
+		status, response = env.do(t, http.MethodPut, fmt.Sprintf("%s/%d?return=meta", path, id), env.userJWT, map[string]any{
+			"operation_id": "verify-commit-000004", "revision": 1, "title": "Notes", "document": playgroundTestDocument(), "segments": []any{valid, invalid},
+		})
+		require.Equal(t, http.StatusBadRequest, status, response)
+		settings := operation_setting.GetObjectStorageSetting()
+		previous := settings.DailyDownloadMegabytesPerUser
+		settings.DailyDownloadMegabytesPerUser = 0
+		t.Cleanup(func() { settings.DailyDownloadMegabytesPerUser = previous })
+		status, response = commit("verify-commit-000005", valid)
+		require.Equal(t, http.StatusOK, status, response)
+	})
+}
+
+// TestPlaygroundServerReadsCountAgainstDownloadAllowance checks that every
+// time the server assembles a conversation from the bucket, the download is
+// counted, so repeated requests cannot read it for free.
+func TestPlaygroundServerReadsCountAgainstDownloadAllowance(t *testing.T) {
+	runClientDeviceDialects(t, func(t *testing.T, env *clientDeviceTestEnv) {
+		useFakeBucket(t)
+		path := "/api/playground/conversations"
+		status, response := env.do(t, http.MethodPost, path, env.userJWT, map[string]any{
+			"operation_id": "charge-create-000001", "title": "Notes", "document": playgroundTestDocument(playgroundTestMessage("m1", "hello")),
+		})
+		require.Equal(t, http.StatusOK, status, response)
+		id := int64(response["data"].(map[string]any)["id"].(float64))
+		require.Equal(t, "s3", response["data"].(map[string]any)["storage"])
+
+		settings := operation_setting.GetObjectStorageSetting()
+		previous := settings.DailyDownloadMegabytesPerUser
+		settings.DailyDownloadMegabytesPerUser = 0
+		t.Cleanup(func() { settings.DailyDownloadMegabytesPerUser = previous })
+
+		// Another server, or this one after a restart, has to download it.
+		model.ForgetPlaygroundDocuments()
+		status, response = env.do(t, http.MethodPatch, fmt.Sprintf("%s/%d?return=meta", path, id), env.userJWT, map[string]any{
+			"operation_id": "charge-patch-0000001", "revision": 1, "patch": map[string]any{"draft": "typing"},
+		})
+		assert.Equal(t, http.StatusTooManyRequests, status, response)
+		assert.Equal(t, "OBJECT_QUOTA_EXCEEDED", response["code"])
+	})
+}
+
+// TestPlaygroundServerKeepsDocumentsItWrote checks that saving a conversation
+// kept in the bucket does not download what this server just wrote there:
+// autosaves would otherwise spend the whole document from the allowance each
+// time.
+func TestPlaygroundServerKeepsDocumentsItWrote(t *testing.T) {
+	runClientDeviceDialects(t, func(t *testing.T, env *clientDeviceTestEnv) {
+		bucket := useFakeBucket(t)
+		path := "/api/playground/conversations"
+		status, response := env.do(t, http.MethodPost, path, env.userJWT, map[string]any{
+			"operation_id": "keep-create-0000001", "title": "Notes", "document": playgroundTestDocument(playgroundTestMessage("m1", "hello")),
+		})
+		require.Equal(t, http.StatusOK, status, response)
+		id := int64(response["data"].(map[string]any)["id"].(float64))
+		require.Equal(t, "s3", response["data"].(map[string]any)["storage"])
+
+		for revision, operation := range []string{"keep-patch-00000001", "keep-patch-00000002"} {
+			status, response = env.do(t, http.MethodPatch, fmt.Sprintf("%s/%d?return=meta", path, id), env.userJWT, map[string]any{
+				"operation_id": operation, "revision": revision + 1, "messages": map[string]any{"keep": revision + 1, "append": []any{playgroundTestMessage(fmt.Sprintf("m%d", revision+2), "more")}},
+			})
+			require.Equal(t, http.StatusOK, status, response)
+		}
+		assert.Zero(t, bucket.downloads)
+
+		status, response = env.do(t, http.MethodGet, fmt.Sprintf("%s/%d", path, id), env.userJWT, nil)
+		require.Equal(t, http.StatusOK, status, response)
+		document := response["data"].(map[string]any)["document"].(map[string]any)
+		assert.Len(t, document["messages"], 3)
+		assert.Zero(t, bucket.downloads)
 	})
 }

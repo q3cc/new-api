@@ -17,6 +17,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/pkg/objectstore"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/samber/hot"
 	"gorm.io/gorm"
 )
 
@@ -47,7 +48,31 @@ var (
 	// the bucket as described; the client uploads it again or saves the
 	// whole document instead.
 	ErrPlaygroundSegmentMissing = errors.New("A part of this conversation did not reach cloud storage. Save again.")
+	// ErrPlaygroundTransferLimit reports that a read from the bucket would
+	// exceed the user's daily download allowance.
+	ErrPlaygroundTransferLimit = errors.New("Daily cloud transfer limit reached. Try again tomorrow.")
 )
+
+// chargePlaygroundRead counts a download the server makes from the bucket on
+// a user's behalf against that user's daily allowance. Reads sharing a key
+// within the allowance window are charged once; an empty key charges this
+// read on its own.
+func chargePlaygroundRead(ctx context.Context, store *objectstore.Store, userId int, key string, size int64) error {
+	if key == "" {
+		key = "server-read/" + common.GetUUID()
+	}
+	limit := int64(operation_setting.GetObjectStorageSetting().DailyDownloadMegabytesPerUser) << 20
+	charges := []objectstore.ObjectCharge{{Key: key, Size: size}}
+	charged, err := objectstore.Charge(ctx, userId, objectstore.Download, charges, limit, store.TTL())
+	if err != nil {
+		common.SysLog(common.LogText("playground download allowance check failed: %v", err))
+		return ErrPlaygroundStorageUnavailable
+	}
+	if !charged {
+		return ErrPlaygroundTransferLimit
+	}
+	return nil
+}
 
 // PlaygroundSegment describes one segment object.
 type PlaygroundSegment struct {
@@ -380,6 +405,24 @@ func playgroundCommittedColumns(row *PlaygroundConversation, document []byte, se
 		if info.Size != segment.Size || (info.ChecksumSHA256 != "" && info.ChecksumSHA256 != segment.Sha256) || info.LastModified.Before(cutoff) {
 			return nil, nil, ErrPlaygroundSegmentMissing
 		}
+		// The client names the hash and uncompressed size; read the object
+		// to hold the segment to them and to the rules for messages. A
+		// retried commit reads the same immutable object and is not charged
+		// again.
+		if err := chargePlaygroundRead(ctx, store, row.UserId, "verify/"+pending.ObjectKey, segment.Size); err != nil {
+			return nil, nil, err
+		}
+		segmentMessages, err := readPlaygroundSegment(ctx, store, pending.ObjectKey, segment)
+		if errors.Is(err, ErrPlaygroundDamaged) {
+			return nil, nil, ErrPlaygroundSegmentMissing
+		}
+		if err != nil {
+			common.SysLog(common.LogText("playground segment check failed: %v", err))
+			return nil, nil, ErrPlaygroundStorageUnavailable
+		}
+		if err := validatePlaygroundMessages(segmentMessages, map[string]bool{}); err != nil {
+			return nil, nil, err
+		}
 	}
 	columns, err := playgroundSegmentColumns(rest, segments, total)
 	return columns, uploadIDs, err
@@ -398,10 +441,15 @@ func readPlaygroundSegment(ctx context.Context, store *objectstore.Store, key st
 		if err != nil {
 			return nil, ErrPlaygroundDamaged
 		}
-		raw, err = io.ReadAll(io.LimitReader(reader, PlaygroundDocumentLimit+1))
-		if err != nil || len(raw) > PlaygroundDocumentLimit {
+		// Read no more than the segment says it holds, so a segment cannot
+		// expand past the size counted against the document limit.
+		raw, err = io.ReadAll(io.LimitReader(reader, min(segment.Bytes, PlaygroundDocumentLimit)+1))
+		if err != nil {
 			return nil, ErrPlaygroundDamaged
 		}
+	}
+	if int64(len(raw)) != segment.Bytes {
+		return nil, ErrPlaygroundDamaged
 	}
 	sum := sha256.Sum256(raw)
 	if hex.EncodeToString(sum[:]) != segment.Hash {
@@ -414,9 +462,41 @@ func readPlaygroundSegment(ctx context.Context, store *objectstore.Store, key st
 	return messages, nil
 }
 
+// playgroundCachedDocument is the document of a conversation kept in the
+// bucket at one revision, as this server last wrote or assembled it.
+type playgroundCachedDocument struct {
+	revision int64
+	hash     string
+	document json.RawMessage
+}
+
+// Assembling a document downloads all of its segments and is charged to the
+// user, so every autosave would pay for the whole conversation again. One
+// entry per conversation, at most 8 MB each, bounds the memory.
+var playgroundDocuments = hot.NewHotCache[int64, playgroundCachedDocument](hot.LRU, 32).WithTTL(15 * time.Minute).Build()
+
+// rememberPlaygroundDocument keeps the document of row at its current
+// revision. Every write that changes the content advances the revision, so a
+// later revision never matches an older entry.
+func rememberPlaygroundDocument(row *PlaygroundConversation, document json.RawMessage) {
+	if row.Storage != StorageObject || row.Revision <= 0 {
+		playgroundDocuments.Delete(row.Id)
+		return
+	}
+	playgroundDocuments.Set(row.Id, playgroundCachedDocument{revision: row.Revision, hash: row.LastHash, document: document})
+}
+
+// ForgetPlaygroundDocuments drops every kept document, as a restart does.
+func ForgetPlaygroundDocuments() {
+	playgroundDocuments.Purge()
+}
+
 // objectDocument assembles the document of a conversation kept in the
 // bucket. The segments download a few at a time.
 func (row *PlaygroundConversation) objectDocument() (json.RawMessage, error) {
+	if cached, ok, _ := playgroundDocuments.Get(row.Id); ok && cached.revision == row.Revision && cached.hash == row.LastHash {
+		return cached.document, nil
+	}
 	store := objectstore.ReadStore()
 	if store == nil {
 		return nil, ErrPlaygroundStorageUnavailable
@@ -431,6 +511,16 @@ func (row *PlaygroundConversation) objectDocument() (json.RawMessage, error) {
 	}
 	ctx, cancel := playgroundObjectContext()
 	defer cancel()
+	var size int64
+	for _, segment := range segments {
+		size += segment.Size
+	}
+	if err := chargePlaygroundRead(ctx, store, row.UserId, "", size); err != nil {
+		return nil, err
+	}
+	// Browsers that save by segments never need this read; the log shows how
+	// much bucket traffic the server-side fallback causes.
+	common.SysLog(common.LogText("playground conversation %d read whole from the bucket: %d bytes", row.Id, size))
 	parts := make([][]json.RawMessage, len(segments))
 	errs := make([]error, len(segments))
 	limit := make(chan struct{}, 4)
@@ -459,7 +549,12 @@ func (row *PlaygroundConversation) objectDocument() (json.RawMessage, error) {
 		return nil, err
 	}
 	fields["messages"] = list
-	return common.MarshalRawText(fields)
+	document, err := common.MarshalRawText(fields)
+	if err != nil {
+		return nil, err
+	}
+	rememberPlaygroundDocument(row, document)
+	return document, nil
 }
 
 // manifestDocument is the document of a conversation kept in the bucket with

@@ -180,7 +180,44 @@ func (write *PlaygroundWrite) Validate() error {
 		}
 	}
 	keys := make(map[string]bool, len(doc.Messages))
-	for _, raw := range doc.Messages {
+	if err := validatePlaygroundMessages(doc.Messages, keys); err != nil {
+		return err
+	}
+	if doc.CompressionSettings != nil {
+		if err := doc.CompressionSettings.Validate(); err != nil {
+			return err
+		}
+	}
+	if doc.CompressionAttempt != "" && doc.CompressionAttempt != "requested" && doc.CompressionAttempt != "failed" {
+		return ErrPlaygroundSettingsInvalid
+	}
+	for name, limit := range doc.ContextLimits {
+		capability := GetPlaygroundModelCapability(name)
+		// Models outside the capability table get their limit from the user or
+		// from a provider's context-length error, within a plausible bound.
+		ceiling := maxPlaygroundCustomContextLimit
+		if capability.TextGeneration {
+			ceiling = max(capability.ContextWindow, capability.InputLimit)
+		}
+		if !validPlaygroundModelName(name) || limit < 1 || limit > ceiling {
+			return ErrPlaygroundSettingsInvalid
+		}
+	}
+	if c := doc.Compression; c != nil {
+		// Any chat model may have produced the summary: without a configured
+		// compression model the conversation's own model compresses.
+		if strings.TrimSpace(c.Summary) == "" || (!segmented && !keys[c.Boundary]) || len(c.SourceHash) != 64 || !validPlaygroundModelName(c.Model) || c.CreatedAt <= 0 {
+			return ErrPlaygroundSettingsInvalid
+		}
+	}
+	return nil
+}
+
+// validatePlaygroundMessages checks stored conversation messages and adds
+// their keys to keys; a key already there is a duplicate. Whole documents and
+// the segments a browser uploads are held to the same rules.
+func validatePlaygroundMessages(messages []json.RawMessage, keys map[string]bool) error {
+	for _, raw := range messages {
 		var message struct {
 			SelectedVersionId string `json:"selectedVersionId"`
 			Key               string `json:"key"`
@@ -214,33 +251,6 @@ func (write *PlaygroundWrite) Validate() error {
 		}
 		if !selectedFound {
 			return ErrPlaygroundInvalid
-		}
-	}
-	if doc.CompressionSettings != nil {
-		if err := doc.CompressionSettings.Validate(); err != nil {
-			return err
-		}
-	}
-	if doc.CompressionAttempt != "" && doc.CompressionAttempt != "requested" && doc.CompressionAttempt != "failed" {
-		return ErrPlaygroundSettingsInvalid
-	}
-	for name, limit := range doc.ContextLimits {
-		capability := GetPlaygroundModelCapability(name)
-		// Models outside the capability table get their limit from the user or
-		// from a provider's context-length error, within a plausible bound.
-		ceiling := maxPlaygroundCustomContextLimit
-		if capability.TextGeneration {
-			ceiling = max(capability.ContextWindow, capability.InputLimit)
-		}
-		if !validPlaygroundModelName(name) || limit < 1 || limit > ceiling {
-			return ErrPlaygroundSettingsInvalid
-		}
-	}
-	if c := doc.Compression; c != nil {
-		// Any chat model may have produced the summary: without a configured
-		// compression model the conversation's own model compresses.
-		if strings.TrimSpace(c.Summary) == "" || (!segmented && !keys[c.Boundary]) || len(c.SourceHash) != 64 || !validPlaygroundModelName(c.Model) || c.CreatedAt <= 0 {
-			return ErrPlaygroundSettingsInvalid
 		}
 	}
 	return nil
@@ -395,6 +405,11 @@ func CreatePlaygroundConversation(userId int, write PlaygroundWrite) (*Playgroun
 	if row.Storage == StorageDatabase {
 		moveNewPlaygroundConversation(&row)
 	}
+	// The bucket now holds what was just sent, unless another write landed
+	// since.
+	if row.Revision == 1 && row.LastHash == hash {
+		rememberPlaygroundDocument(&row, write.Document)
+	}
 	// A replay may find the conversation archived since it was created.
 	document, err := row.document()
 	if err != nil {
@@ -472,6 +487,11 @@ func SavePlaygroundConversation(userId int, id int64, write PlaygroundWrite) (*P
 		}
 		row.Title, row.Revision, row.LastOperation, row.LastHash, row.UpdateTime = write.Title, write.Revision+1, write.OperationId, hash, now
 		row.ContentBytes, row.Storage = playgroundColumnBytes(columns), columns["storage"].(string)
+		// A save by segments sends the messages in the segments, not in
+		// the document.
+		if write.Segments == nil {
+			rememberPlaygroundDocument(&row, write.Document)
+		}
 		return &PlaygroundConversationDetail{PlaygroundConversation: row, Document: write.Document}, nil
 	}
 	return playgroundUnchangedSave(userId, id, write, hash)
@@ -554,6 +574,18 @@ func playgroundUnchangedSave(userId int, id int64, write PlaygroundWrite, hash s
 	if err != nil {
 		return nil, err
 	}
+	if previous != hash && write.Segments == nil {
+		// A whole-document retry of an older PATCH can reproduce the
+		// escaped message bytes locally, even for a stored S3 manifest.
+		write.Document, err = common.Marshal(write.Document)
+		if err != nil {
+			return nil, ErrPlaygroundInvalid
+		}
+		hash, err = playgroundSaveHash(write, actual.Segments)
+		if err != nil {
+			return nil, err
+		}
+	}
 	if previous != hash {
 		return nil, ErrPlaygroundConflict
 	}
@@ -621,10 +653,15 @@ func applyPlaygroundPatch(userId int, id int64, patch PlaygroundPatch) (*Playgro
 	if err := common.Unmarshal(document, &fields); err != nil {
 		return nil, ErrPlaygroundInvalid
 	}
-	// Encoded like the merged document below, so a replay compares equal.
-	before, err := common.MarshalRawText(fields)
-	if err != nil {
-		return nil, ErrPlaygroundInvalid
+	// Older PATCH writers escaped HTML in messages. Compare both sides
+	// with that encoder only on replay, keeping the stored segment bytes
+	// and the hashes used for new saves unchanged.
+	var before []byte
+	if replay {
+		before, err = common.Marshal(fields)
+		if err != nil {
+			return nil, ErrPlaygroundInvalid
+		}
 	}
 	for key, value := range patch.Patch {
 		if bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
@@ -655,20 +692,19 @@ func applyPlaygroundPatch(userId int, id int64, patch PlaygroundPatch) (*Playgro
 	if err := write.Validate(); err != nil {
 		return nil, err
 	}
-	hash, err := playgroundSaveHash(write, nil)
-	if err != nil {
-		return nil, err
-	}
 	if replay {
-		// Reapplying a keep/append patch to its own result is idempotent.
-		previous, err := playgroundSaveHash(PlaygroundWrite{Title: current.Title, Document: before}, nil)
+		after, err := common.Marshal(fields)
 		if err != nil {
-			return nil, err
+			return nil, ErrPlaygroundInvalid
 		}
-		if hash != previous {
+		if write.Title != current.Title || !bytes.Equal(before, after) {
 			return nil, ErrPlaygroundConflict
 		}
 		return &PlaygroundConversationDetail{PlaygroundConversation: current, Document: document}, nil
+	}
+	hash, err := playgroundSaveHash(write, nil)
+	if err != nil {
+		return nil, err
 	}
 	columns, uploadIDs, err := playgroundStoredColumns(&current, merged)
 	if err != nil {
@@ -685,6 +721,7 @@ func applyPlaygroundPatch(userId int, id int64, patch PlaygroundPatch) (*Playgro
 	}
 	current.Title, current.Content, current.Revision, current.LastOperation, current.LastHash, current.UpdateTime = write.Title, LongText(merged), current.Revision+1, write.OperationId, hash, now
 	current.ContentBytes, current.ArchivedAt, current.ArchivedContent, current.Storage = int64(len(merged)), 0, nil, columns["storage"].(string)
+	rememberPlaygroundDocument(&current, merged)
 	return &PlaygroundConversationDetail{PlaygroundConversation: current, Document: merged}, nil
 }
 

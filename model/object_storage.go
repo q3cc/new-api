@@ -186,7 +186,13 @@ func ObjectKeyReferenced(key string) (bool, error) {
 // in the bucket. A configured bucket counts even while storage is off: rows
 // moved back to the database no longer show what they left there.
 func userObjectPrefixWithTx(tx *gorm.DB, userID int, now int64) error {
-	if objectstore.ReadStore() == nil {
+	var lastExpiry int64
+	if err := tx.Model(&ObjectUpload{}).Where("user_id = ?", userID).
+		Select("COALESCE(MAX(expires_at), 0)").Scan(&lastExpiry).Error; err != nil {
+		return err
+	}
+	store := objectstore.ReadStore()
+	if store == nil && lastExpiry == 0 {
 		var count int64
 		if err := tx.Model(&ChatSyncSession{}).Where("user_id = ? AND storage = ?", userID, StorageObject).Count(&count).Error; err != nil {
 			return err
@@ -200,8 +206,21 @@ func userObjectPrefixWithTx(tx *gorm.DB, userID int, now int64) error {
 			return nil
 		}
 	}
+	// Retire the intents so they cannot be committed after deletion. A PUT
+	// already in flight can still finish after the first prefix deletion.
 	if err := tx.Where("user_id = ?", userID).Delete(&ObjectUpload{}).Error; err != nil {
 		return err
 	}
-	return QueueObjectDeletionsWithTx(tx, now, objectstore.UserPrefix(userID))
+	// Even a consumed intent may have a signed URL that is still valid.
+	// Allow the same grace period as a new upload and honor older, longer
+	// expirations if the configured TTL has since been reduced.
+	grace := time.Hour
+	if store != nil {
+		grace += store.TTL()
+	}
+	prefix := objectstore.UserPrefix(userID)
+	return tx.Create(&[]ObjectDeletion{
+		{ObjectKey: prefix, CreatedAt: now, NextAt: now},
+		{ObjectKey: prefix, CreatedAt: now, NextAt: max(now+int64(grace/time.Second), lastExpiry) + 1},
+	}).Error
 }

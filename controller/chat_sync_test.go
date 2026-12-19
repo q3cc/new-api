@@ -24,6 +24,8 @@ import (
 	"github.com/QuantumNous/new-api/pkg/objectstore"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/alicebob/miniredis/v2"
+	"github.com/go-redis/redis/v8"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -388,10 +390,33 @@ func TestChatSyncObjectStorage(t *testing.T) {
 		signed = intent(map[string]any{"session_id": "s-5", "object_sha256": largeSha, "object_size": len(largeData)})["s-5"]
 		code, _ = sendSigned(t, signed["upload"].(map[string]any), largeData)
 		require.Equal(t, http.StatusOK, code)
-		require.Equal(t, model.ChatSyncSaved, commit("s-5", large, largeSha, len(largeData), "")["status"])
-		status, response = env.do(t, http.MethodPost, "/api/user/chat-sessions/fetch", env.userJWT, map[string]any{"session_ids": []string{"s-5"}, "direct": true})
-		assert.Equal(t, http.StatusTooManyRequests, status)
-		assert.Equal(t, "OBJECT_QUOTA_EXCEEDED", response["code"])
+		t.Run("verification and download share the daily allowance", func(t *testing.T) {
+			// Isolate the allowance from other dialects that reuse the same user ID.
+			previousRedis, previousClient := common.RedisEnabled, common.RDB
+			server := miniredis.RunT(t)
+			client := redis.NewClient(&redis.Options{Addr: server.Addr()})
+			common.RedisEnabled, common.RDB = true, client
+			defer func() {
+				common.RedisEnabled, common.RDB = previousRedis, previousClient
+				_ = client.Close()
+			}()
+			write := map[string]any{
+				"session_id": "s-5", "object_sha256": largeSha, "object_size": len(largeData),
+				"content_hash": chatSyncHash(large), "original_size": len(large), "generation": signed["generation"],
+			}
+			before := bucket.downloads
+			status, response := env.do(t, http.MethodPut, "/api/user/chat-sessions", env.userJWT, map[string]any{"sessions": []any{write}})
+			require.Equal(t, http.StatusTooManyRequests, status)
+			assert.Equal(t, "OBJECT_QUOTA_EXCEEDED", response["code"])
+			assert.Equal(t, before, bucket.downloads)
+			// Enough for one verification, but not a second, client-side download.
+			operation_setting.GetObjectStorageSetting().DailyDownloadMegabytesPerUser = (len(largeData) + (1 << 20) - 1) >> 20
+			result := env.upload(t, env.userJWT, "Laptop", write)
+			require.Equal(t, model.ChatSyncSaved, result["s-5"]["status"])
+			status, response = env.do(t, http.MethodPost, "/api/user/chat-sessions/fetch", env.userJWT, map[string]any{"session_ids": []string{"s-5"}, "direct": true})
+			assert.Equal(t, http.StatusTooManyRequests, status)
+			assert.Equal(t, "OBJECT_QUOTA_EXCEEDED", response["code"])
+		})
 
 		// Deleting the account removes everything it kept in the bucket.
 		require.NoError(t, model.DB.AutoMigrate(&model.ExternalIdentityClaim{}, &model.Token{}))
@@ -447,18 +472,18 @@ func TestChatSyncDirectUncompressedLimit(t *testing.T) {
 		useFakeBucket(t)
 		content := "{\"messages\":[\"" + strings.Repeat("x", operation_setting.ChatSyncMaxSessionBytes) + "\"]}"
 		data, sha := gzipText(t, content)
-		// This client does not say how large the content is uncompressed, so it
-		// has to send the content, which the server can measure.
 		write := map[string]any{"session_id": "big", "object_sha256": sha, "object_size": len(data), "content_hash": chatSyncHash(content)}
 		status, body := env.do(t, http.MethodPost, "/api/user/chat-sessions/intent", env.userJWT, map[string]any{"sessions": []any{write}})
 		require.Equal(t, http.StatusOK, status)
 		item := body["data"].(map[string]any)["sessions"].([]any)[0].(map[string]any)
 		code, _ := sendSigned(t, item["upload"].(map[string]any), data)
 		require.Equal(t, http.StatusOK, code)
-		require.Equal(t, chatSyncMissing, env.upload(t, env.userJWT, "Phone", write)["big"]["status"])
+		write["generation"] = item["generation"]
+		for _, size := range []int{1, 0, len(content)} {
+			write["original_size"] = size
+			assert.Equal(t, chatSyncTooLarge, env.upload(t, env.userJWT, "Phone", write)["big"]["status"])
+		}
 		require.Equal(t, chatSyncTooLarge, env.upload(t, env.userJWT, "Phone", chatSession("big", content, ""))["big"]["status"])
-		write["original_size"] = len(content)
-		require.Equal(t, chatSyncTooLarge, env.upload(t, env.userJWT, "Phone", write)["big"]["status"])
 		rows, err := model.GetChatSyncSessions(env.userID, []string{"big"})
 		require.NoError(t, err)
 		assert.Empty(t, rows)
@@ -524,7 +549,7 @@ func TestChatSyncExpiredIntentCannotReplaceNewUpload(t *testing.T) {
 	})
 }
 
-func TestChatSyncDirectCommitChecksObjectWithoutDownload(t *testing.T) {
+func TestChatSyncDirectCommitChecksObjectContent(t *testing.T) {
 	runClientDeviceDialects(t, func(t *testing.T, env *clientDeviceTestEnv) {
 		bucket := useFakeBucket(t)
 		content := strings.Repeat("é", operation_setting.ChatSyncMaxSessionBytes/2)
@@ -545,13 +570,73 @@ func TestChatSyncDirectCommitChecksObjectWithoutDownload(t *testing.T) {
 		write["object_size"] = len(data) - 1
 		assert.Equal(t, chatSyncMissing, commit())
 		write["object_size"] = len(data)
+		write["content_hash"] = chatSyncHash("wrong content")
+		assert.Equal(t, chatSyncMissing, commit())
+		write["content_hash"] = chatSyncHash(content)
+		write["original_size"] = len(content) / 2 // character count instead of UTF-8 bytes
+		assert.Equal(t, chatSyncMissing, commit())
+		write["original_size"] = len(content)
 		require.Equal(t, model.ChatSyncSaved, commit())
 		require.Equal(t, model.ChatSyncUnchanged, commit())
-		assert.Zero(t, bucket.downloads, "bucket downloads are billed, so a commit must not read the content back")
+		write["content_hash"] = chatSyncHash("wrong content")
+		assert.Equal(t, chatSyncMissing, commit(), "retries must still check the content hash")
+		assert.Equal(t, 1, bucket.downloads, "reuse the verified size and hash of this generation")
 		rows, err := model.GetChatSyncSessions(env.userID, []string{"boundary"})
 		require.NoError(t, err)
 		require.Len(t, rows, 1)
 		assert.EqualValues(t, len(data), rows[0].Size)
+		assert.Equal(t, chatSyncHash(content), rows[0].ContentHash)
+		bucket.mu.Lock()
+		delete(bucket.objects, rows[0].ObjectKey)
+		bucket.mu.Unlock()
+		write["content_hash"] = chatSyncHash(content)
+		assert.Equal(t, chatSyncMissing, commit(), "a cached digest does not prove the object still exists")
+	})
+}
+
+func TestChatSyncMalformedUploadDoesNotSuppressCorrection(t *testing.T) {
+	runClientDeviceDialects(t, func(t *testing.T, env *clientDeviceTestEnv) {
+		useFakeBucket(t)
+		wrong, _ := gzipText(t, "first")
+		valid, _ := gzipText(t, "later")
+		for id, data := range map[string][]byte{"wrong-hash": wrong, "broken-gzip": valid[:len(valid)-1]} {
+			write := map[string]any{
+				"session_id": id, "name": "Chat " + id, "object_sha256": chatSyncHash(string(data)),
+				"object_size": len(data), "content_hash": chatSyncHash("later"), "original_size": len("later"),
+			}
+			status, body := env.do(t, http.MethodPost, "/api/user/chat-sessions/intent", env.userJWT, map[string]any{"sessions": []any{write}})
+			require.Equal(t, http.StatusOK, status)
+			intent := body["data"].(map[string]any)["sessions"].([]any)[0].(map[string]any)
+			code, _ := sendSigned(t, intent["upload"].(map[string]any), data)
+			require.Equal(t, http.StatusOK, code)
+			write["generation"] = intent["generation"]
+			assert.Equal(t, chatSyncMissing, env.upload(t, env.userJWT, "Phone", write)[id]["status"])
+			require.Equal(t, model.ChatSyncSaved, env.upload(t, env.userJWT, "Phone", chatSession(id, "later", ""))[id]["status"])
+			status, body = env.do(t, http.MethodPost, "/api/user/chat-sessions/fetch", env.userJWT, map[string]any{"session_ids": []string{id}})
+			require.Equal(t, http.StatusOK, status)
+			assert.Equal(t, "later", body["data"].(map[string]any)["sessions"].([]any)[0].(map[string]any)["content"])
+		}
+	})
+}
+
+func TestChatSyncLegacyClientUploadsOnce(t *testing.T) {
+	runClientDeviceDialects(t, func(t *testing.T, env *clientDeviceTestEnv) {
+		bucket := useFakeBucket(t)
+		data, sha := gzipText(t, "hello")
+		write := map[string]any{"session_id": "legacy", "name": "Chat legacy", "object_sha256": sha, "object_size": len(data), "content_hash": chatSyncHash("hello")}
+		status, body := env.do(t, http.MethodPost, "/api/user/chat-sessions/intent", env.userJWT, map[string]any{"sessions": []any{write}})
+		require.Equal(t, http.StatusOK, status, body)
+		intent := body["data"].(map[string]any)["sessions"].([]any)[0].(map[string]any)
+		require.Equal(t, "upload", intent["status"])
+		code, _ := sendSigned(t, intent["upload"].(map[string]any), data)
+		require.Equal(t, http.StatusOK, code)
+		// Legacy clients omit both generation and original_size. A missing
+		// response would make them upload the whole conversation again.
+		require.Equal(t, model.ChatSyncSaved, env.upload(t, env.userJWT, "Phone", write)["legacy"]["status"])
+		var pending int64
+		require.NoError(t, model.DB.Model(&model.ObjectUpload{}).Count(&pending).Error)
+		assert.Zero(t, pending)
+		assert.Len(t, bucket.keys(), 1)
 	})
 }
 
@@ -581,5 +666,46 @@ func TestChatSyncLegacyOversizeAndMissingBatch(t *testing.T) {
 		assert.Equal(t, "intact", byID["ok"]["content"])
 		assert.Equal(t, "unavailable", byID["gone"]["status"])
 		assert.NotContains(t, byID["gone"], "content")
+	})
+}
+
+func TestChatSyncCommittedObjectSkipsDownloadAndQuotaStaysPerSession(t *testing.T) {
+	runClientDeviceDialects(t, func(t *testing.T, env *clientDeviceTestEnv) {
+		bucket := useFakeBucket(t)
+		content := "hello from the phone"
+		data, sha := gzipText(t, content)
+		write := map[string]any{"session_id": "kept", "name": "Kept", "object_sha256": sha, "object_size": len(data), "content_hash": chatSyncHash(content), "original_size": len(content)}
+		status, resp := env.do(t, http.MethodPost, "/api/user/chat-sessions/intent", env.userJWT, map[string]any{"sessions": []any{write}})
+		require.Equal(t, http.StatusOK, status, resp)
+		signed := resp["data"].(map[string]any)["sessions"].([]any)[0].(map[string]any)
+		code, _ := sendSigned(t, signed["upload"].(map[string]any), data)
+		require.Equal(t, http.StatusOK, code)
+		write["generation"] = signed["generation"]
+		require.Equal(t, model.ChatSyncSaved, env.upload(t, env.userJWT, "Phone", write)["kept"]["status"])
+		require.Equal(t, 1, bucket.downloads)
+
+		// A restart or an expired digest must not turn a committed object
+		// into another billable download.
+		chatSyncDigests.Purge()
+		assert.Equal(t, model.ChatSyncUnchanged, env.upload(t, env.userJWT, "Phone", write)["kept"]["status"])
+		write["name"], write["base_hash"] = "Renamed", chatSyncHash(content)
+		assert.Equal(t, model.ChatSyncSaved, env.upload(t, env.userJWT, "Phone", write)["kept"]["status"])
+		assert.Equal(t, 1, bucket.downloads)
+
+		// Running out of transfer allowance stops one session, not the
+		// batch: sessions already saved keep their results.
+		settings := operation_setting.GetObjectStorageSetting()
+		settings.DailyDownloadMegabytesPerUser = 0
+		other, otherSha := gzipText(t, "another chat")
+		fresh := map[string]any{"session_id": "fresh", "object_sha256": otherSha, "object_size": len(other), "content_hash": chatSyncHash("another chat"), "original_size": len("another chat")}
+		status, resp = env.do(t, http.MethodPost, "/api/user/chat-sessions/intent", env.userJWT, map[string]any{"sessions": []any{fresh}})
+		require.Equal(t, http.StatusOK, status, resp)
+		signed = resp["data"].(map[string]any)["sessions"].([]any)[0].(map[string]any)
+		code, _ = sendSigned(t, signed["upload"].(map[string]any), other)
+		require.Equal(t, http.StatusOK, code)
+		fresh["generation"] = signed["generation"]
+		results := env.upload(t, env.userJWT, "Phone", chatSession("legacy", "typed on an old client", ""), fresh)
+		assert.Equal(t, model.ChatSyncSaved, results["legacy"]["status"])
+		assert.Equal(t, model.ChatSyncLimited, results["fresh"]["status"])
 	})
 }
