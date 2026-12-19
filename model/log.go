@@ -582,12 +582,15 @@ func (f LogFilter) apply(tx *gorm.DB) (*gorm.DB, error) {
 	return tx, nil
 }
 
-func GetAllLogs(filter LogFilter, startIdx int, num int) (logs []*Log, total int64, err error) {
-	tx, err := filter.apply(LOG_DB)
+// GetAllLogs lists the logs matching filter for the admin console. ctx ends
+// the queries when the request goes away.
+func GetAllLogs(ctx context.Context, filter LogFilter, startIdx int, num int) (logs []*Log, total int64, err error) {
+	tx, err := filter.apply(LOG_DB.WithContext(ctx))
 	if err != nil {
 		return nil, 0, err
 	}
-	err = tx.Model(&Log{}).Count(&total).Error
+	// Administrators page through every matching log, so the total is exact.
+	err = tx.Session(&gorm.Session{}).Model(&Log{}).Count(&total).Error
 	if err != nil {
 		return nil, 0, err
 	}
@@ -646,14 +649,27 @@ func GetAllLogs(filter LogFilter, startIdx int, num int) (logs []*Log, total int
 	return logs, total, err
 }
 
+// logSearchCountLimit caps the total GetUserLogs reports. Counting every
+// matching row of a large logs table reads all of it on each page view.
 const logSearchCountLimit = 10000
 
-func GetUserLogs(userId int, filter LogFilter, startIdx int, num int) (logs []*Log, total int64, err error) {
-	tx, err := filter.apply(LOG_DB.Where("logs.user_id = ?", userId))
+// countMatchingLogs counts the logs tx selects, up to logSearchCountLimit.
+// GORM's Count ignores Limit, so the cap is applied in a subquery.
+func countMatchingLogs(tx *gorm.DB) (int64, error) {
+	matching := tx.Session(&gorm.Session{}).Model(&Log{}).Select("1").Limit(logSearchCountLimit)
+	var total int64
+	err := tx.Session(&gorm.Session{NewDB: true}).Table("(?) AS matching_logs", matching).Count(&total).Error
+	return total, err
+}
+
+// GetUserLogs lists the logs of one user. ctx ends the queries when the
+// request goes away.
+func GetUserLogs(ctx context.Context, userId int, filter LogFilter, startIdx int, num int) (logs []*Log, total int64, err error) {
+	tx, err := filter.apply(LOG_DB.WithContext(ctx).Where("logs.user_id = ?", userId))
 	if err != nil {
 		return nil, 0, err
 	}
-	err = tx.Model(&Log{}).Limit(logSearchCountLimit).Count(&total).Error
+	total, err = countMatchingLogs(tx)
 	if err != nil {
 		common.SysError(common.LogText("failed to count user logs: %s", err.Error()))
 		return nil, 0, common.NewMessage("Failed to query logs")
