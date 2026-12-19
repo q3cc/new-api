@@ -317,11 +317,16 @@ export class ConversationWorkspace {
     const archived = Boolean(hint.archived)
     const total = hint.bytes || undefined
     this.publish({ openProgress: { id, loaded: 0, total, archived } })
-    const row = await getConversation(id, this.controller.signal, (loaded) => {
-      if (this.isActive() && this.snapshot.openProgress?.id === id) {
-        this.publish({ openProgress: { id, loaded, total, archived } })
+    const row = await getConversation(
+      id,
+      this.owner,
+      this.controller.signal,
+      (loaded) => {
+        if (this.isActive() && this.snapshot.openProgress?.id === id) {
+          this.publish({ openProgress: { id, loaded, total, archived } })
+        }
       }
-    }).finally(() => {
+    ).finally(() => {
       if (this.isActive() && this.snapshot.openProgress?.id === id) {
         this.publish({ openProgress: undefined })
       }
@@ -581,11 +586,17 @@ export class ConversationWorkspace {
     const base = entry.saved
     if (entry.row.id && entry.row.storage === 's3' && segmentsSupported()) {
       if (!isConversationPatch(write)) {
-        return writeConversationSegments(entry.row.id, write, signal)
+        return writeConversationSegments(
+          entry.row.id,
+          this.owner,
+          write,
+          signal
+        )
       }
       if (base) {
         return writeConversationSegments(
           entry.row.id,
+          this.owner,
           {
             operation_id: write.operation_id,
             revision: write.revision,

@@ -202,17 +202,22 @@ function isGzip(bytes: Uint8Array): boolean {
 
 /**
  * Downloads the messages a conversation's segments hold, taking segments
- * this device has kept from earlier and verifying each one downloaded.
+ * this device has kept from earlier for the owner and verifying each one
+ * downloaded.
  * onProgress receives the uncompressed bytes loaded so far.
  */
 export async function loadSegmentMessages(
   id: number,
+  owner: number,
   segments: readonly ConversationSegment[],
   signal?: AbortSignal,
   onProgress?: (loaded: number) => void
 ): Promise<unknown[]> {
   for (const segment of segments) rememberSegment(id, segment)
-  const texts = await readCachedSegments(segments.map((item) => item.hash))
+  const texts = await readCachedSegments(
+    owner,
+    segments.map((item) => item.hash)
+  )
   let loaded = 0
   for (const segment of segments) {
     if (texts.has(segment.hash)) loaded += segment.bytes
@@ -249,8 +254,10 @@ export async function loadSegmentMessages(
       onProgress?.(loaded)
     })
     // The device copy only saves a later download; failing to keep it is
-    // not a failure to open.
-    await writeCachedSegments(fetched).catch(() => {})
+    // not a failure to open. A load cancelled by signing out keeps nothing.
+    if (!signal?.aborted) {
+      await writeCachedSegments(owner, fetched).catch(() => {})
+    }
   }
   const messages: unknown[] = []
   for (const segment of segments) {
@@ -269,6 +276,7 @@ export async function loadSegmentMessages(
  */
 export async function uploadSegmentMessages(
   id: number,
+  owner: number,
   messages: readonly unknown[],
   signal?: AbortSignal
 ): Promise<ConversationSegment[]> {
@@ -320,9 +328,12 @@ export async function uploadSegmentMessages(
     await transfer(upload.signed, signal, packed.get(upload.hash))
   })
   // What this device just wrote it will read back next.
-  await writeCachedSegments(
-    new Map(parts.map((part) => [part.hash, part.text]))
-  ).catch(() => {})
+  if (!signal?.aborted) {
+    await writeCachedSegments(
+      owner,
+      new Map(parts.map((part) => [part.hash, part.text]))
+    ).catch(() => {})
+  }
   const list = parts.map((part) => {
     const segment = committed.get(part.hash)
     if (!segment) throw new SegmentTransferError('A segment was not accepted')
@@ -330,6 +341,15 @@ export async function uploadSegmentMessages(
   })
   for (const segment of list) rememberSegment(id, segment)
   return list
+}
+
+/**
+ * Whether signing failed because a save replaced the conversation's segment
+ * list after it was read: the server answers 409 without a code then.
+ */
+export function isSegmentListChanged(error: unknown): boolean {
+  if (!isAxiosError(error) || error.response?.status !== 409) return false
+  return !(error.response.data as { code?: string } | undefined)?.code
 }
 
 /**

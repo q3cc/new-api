@@ -131,7 +131,7 @@ it('opens a conversation in cloud storage by downloading and verifying its segme
   )
   vi.stubGlobal('fetch', fetch)
 
-  const opened = await getConversation(7)
+  const opened = await getConversation(7, 1)
 
   expect(get).toHaveBeenCalledTimes(1)
   expect(get.mock.calls[0][1]?.params).toEqual({ segments: 1 })
@@ -161,11 +161,122 @@ it('opens through the server when a downloaded segment does not match its hash',
     vi.fn(async () => new Response(gzipSync('[{"key":"forged"}]')))
   )
 
-  const opened = await getConversation(7)
+  const opened = await getConversation(7, 1)
 
   expect(get).toHaveBeenCalledTimes(2)
   expect(get.mock.calls[1][1]?.params).toBeUndefined()
   expect(opened.document.messages.map((item) => item.key)).toEqual(['m1'])
+})
+
+const listChanged = () =>
+  new AxiosError('conflict', '409', undefined, undefined, {
+    status: 409,
+    data: {
+      success: false,
+      message:
+        'This conversation has changed. Load the latest version or save a copy.',
+    },
+  } as AxiosResponse)
+
+it('reads the segment list again and opens the new one when a save replaces a segment before signing', async () => {
+  const first = stored([message('m1', 'hello')])
+  const replaced = stored([message('m2', 'partial')])
+  const latest = stored([message('m2', 'partial reply, now complete')])
+  const get = vi
+    .spyOn(api, 'get')
+    .mockResolvedValueOnce(
+      ok({
+        ...row,
+        document: document([]),
+        segments: [first.segment, replaced.segment],
+      })
+    )
+    .mockResolvedValueOnce(
+      ok({
+        ...row,
+        revision: 4,
+        document: document([]),
+        segments: [first.segment, latest.segment],
+      })
+    )
+  const post = vi
+    .spyOn(api, 'post')
+    .mockRejectedValueOnce(listChanged())
+    .mockResolvedValueOnce(
+      ok({
+        downloads: {
+          [first.segment.hash]: { method: 'GET', url: 'https://bucket/1' },
+          [latest.segment.hash]: { method: 'GET', url: 'https://bucket/2' },
+        },
+      })
+    )
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(
+      async (url: string) =>
+        new Response(
+          new Uint8Array(url.endsWith('1') ? first.body : latest.body)
+        )
+    )
+  )
+
+  const opened = await getConversation(7, 1)
+
+  expect(get).toHaveBeenCalledTimes(2)
+  expect(get.mock.calls.map((call) => call[1]?.params)).toEqual([
+    { segments: 1 },
+    { segments: 1 },
+  ])
+  expect(post.mock.calls[1][1]).toEqual({
+    hashes: [first.segment.hash, latest.segment.hash],
+  })
+  expect(opened.revision).toBe(4)
+  expect(
+    opened.document.messages.map((item) => item.versions[0].content)
+  ).toEqual(['hello', 'partial reply, now complete'])
+})
+
+it('opens through the server after the segment list changes on three attempts in a row', async () => {
+  const first = stored([message('m1', 'hello')])
+  const get = vi
+    .spyOn(api, 'get')
+    .mockResolvedValueOnce(
+      ok({ ...row, document: document([]), segments: [first.segment] })
+    )
+    .mockResolvedValueOnce(
+      ok({ ...row, document: document([]), segments: [first.segment] })
+    )
+    .mockResolvedValueOnce(
+      ok({ ...row, document: document([]), segments: [first.segment] })
+    )
+    .mockResolvedValueOnce(
+      ok({ ...row, document: document([message('m1', 'hello')]) })
+    )
+  const post = vi.spyOn(api, 'post').mockRejectedValue(listChanged())
+
+  const opened = await getConversation(7, 1)
+
+  expect(post).toHaveBeenCalledTimes(3)
+  expect(get).toHaveBeenCalledTimes(4)
+  expect(get.mock.calls[3][1]?.params).toBeUndefined()
+  expect(opened.document.messages.map((item) => item.key)).toEqual(['m1'])
+})
+
+it('fails to open without reading the list again when signing is refused for another reason', async () => {
+  const first = stored([message('m1', 'hello')])
+  const get = vi
+    .spyOn(api, 'get')
+    .mockResolvedValue(
+      ok({ ...row, document: document([]), segments: [first.segment] })
+    )
+  const forbidden = new AxiosError('forbidden', '403', undefined, undefined, {
+    status: 403,
+    data: { success: false, message: 'Forbidden' },
+  } as AxiosResponse)
+  vi.spyOn(api, 'post').mockRejectedValue(forbidden)
+
+  await expect(getConversation(7, 1)).rejects.toBe(forbidden)
+  expect(get).toHaveBeenCalledTimes(1)
 })
 
 it('uploads only the segments the conversation does not list and commits the list with empty messages', async () => {
@@ -206,7 +317,7 @@ it('uploads only the segments the conversation does not list and commits the lis
     .spyOn(api, 'put')
     .mockResolvedValue(ok({ ...row, revision: 4 }))
 
-  const saved = await writeConversationSegments(7, write)
+  const saved = await writeConversationSegments(7, 1, write)
 
   expect(post.mock.calls[0][0]).toBe(
     '/api/playground/conversations/7/segments/intent'
@@ -251,7 +362,7 @@ it('saves the whole document through the server when a committed segment did not
     .mockRejectedValueOnce(missing)
     .mockResolvedValueOnce(ok({ ...row, revision: 4 }))
 
-  await writeConversationSegments(7, write)
+  await writeConversationSegments(7, 1, write)
 
   expect(put).toHaveBeenCalledTimes(2)
   const fallback = JSON.parse(put.mock.calls[1][1] as string)

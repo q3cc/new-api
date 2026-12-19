@@ -35,6 +35,7 @@ import {
   IMPORTED_CONVERSATION_TITLE,
 } from './constants'
 import {
+  isSegmentListChanged,
   loadSegmentMessages,
   segmentsSupported,
   shouldSaveThroughServer,
@@ -240,12 +241,15 @@ export async function listConversations(
   })
   return requireServerSuccess(res.data).data
 }
+/** Reads of a segment list that changes while the conversation opens. */
+const SEGMENT_LIST_ATTEMPTS = 3
 /**
- * Fetches a conversation; onProgress receives the bytes of the response read
- * so far.
+ * Fetches a conversation of the owner; onProgress receives the bytes of the
+ * response read so far.
  */
 export async function getConversation(
   id: number,
+  owner: number,
   signal?: AbortSignal,
   onProgress?: (loaded: number) => void
 ) {
@@ -261,9 +265,15 @@ export async function getConversation(
         onProgress(event.loaded),
     }),
   }
-  if (segmentsSupported()) {
-    // A conversation kept in cloud storage comes as its segment list, which
-    // the browser downloads itself; any other comes whole.
+  // A conversation kept in cloud storage comes as its segment list, which
+  // the browser downloads itself; any other comes whole. A save between
+  // reading the list and signing it replaces segments, so the list is read
+  // again a few times before the server reads the segments instead.
+  for (
+    let attempt = 1;
+    segmentsSupported() && attempt <= SEGMENT_LIST_ATTEMPTS;
+    attempt++
+  ) {
     const res = await api.get<
       Envelope<SavedConversation & { segments?: ConversationSegment[] }>
     >(`${path}/${id}`, { ...config, params: { segments: 1 } })
@@ -272,6 +282,7 @@ export async function getConversation(
     try {
       const messages = await loadSegmentMessages(
         id,
+        owner,
         row.segments,
         signal,
         onProgress
@@ -282,8 +293,10 @@ export async function getConversation(
         document: { ...row.document, messages: messages as Message[] },
       })
     } catch (error) {
-      if (signal?.aborted || !shouldSaveThroughServer(error)) throw error
-      // The server reads the segments instead.
+      if (signal?.aborted) throw error
+      if (isSegmentListChanged(error)) continue
+      if (!shouldSaveThroughServer(error)) throw error
+      break
     }
   }
   const res = await api.get<Envelope<SavedConversation>>(
@@ -350,13 +363,19 @@ export async function writeConversation(
  */
 export async function writeConversationSegments(
   id: number,
+  owner: number,
   write: ConversationWrite,
   signal?: AbortSignal
 ) {
   serializeWithinLimit(write)
   let segments: ConversationSegment[]
   try {
-    segments = await uploadSegmentMessages(id, write.document.messages, signal)
+    segments = await uploadSegmentMessages(
+      id,
+      owner,
+      write.document.messages,
+      signal
+    )
     const res = await api.put<Envelope<ConversationSummary>>(
       `${path}/${id}`,
       JSON.stringify({

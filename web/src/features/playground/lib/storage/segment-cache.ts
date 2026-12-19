@@ -18,15 +18,19 @@ For commercial licensing, please contact support@quantumnous.com
 */
 
 /**
- * Conversation segments kept on this device, by the SHA-256 that names them,
- * so opening a conversation again downloads only segments that changed. A
- * segment's hash names its content, so a kept copy never goes stale; the
- * least recently used ones go once the cache holds SEGMENT_CACHE_LIMIT.
+ * Conversation segments kept on this device, by the user they were read or
+ * written for and the SHA-256 that names them, so opening a conversation again
+ * downloads only segments that changed. A segment's hash names its content,
+ * so a kept copy never goes stale; the least recently used ones go once the
+ * cache holds SEGMENT_CACHE_LIMIT. Signing out clears the cache.
  */
-type CachedSegment = { hash: string; text: string; used: number }
+type CachedSegment = { owner: number; hash: string; text: string; used: number }
 
 const databaseName = 'new-api-playground-segments'
 const storeName = 'segments'
+// Version 1 kept segments by hash alone, readable by whoever used the browser
+// next; upgrading drops them.
+const databaseVersion = 2
 export const SEGMENT_CACHE_LIMIT = 300
 
 let database: Promise<IDBDatabase> | undefined
@@ -38,10 +42,14 @@ function openDatabase(): Promise<IDBDatabase> {
       reject(new Error('IndexedDB is unavailable'))
       return
     }
-    const request = indexedDB.open(databaseName, 1)
+    const request = indexedDB.open(databaseName, databaseVersion)
     request.addEventListener('upgradeneeded', () => {
-      const store = request.result.createObjectStore(storeName, {
-        keyPath: 'hash',
+      const db = request.result
+      if (db.objectStoreNames.contains(storeName)) {
+        db.deleteObjectStore(storeName)
+      }
+      const store = db.createObjectStore(storeName, {
+        keyPath: ['owner', 'hash'],
       })
       store.createIndex('used', 'used')
     })
@@ -74,8 +82,12 @@ function finished(transaction: IDBTransaction): Promise<void> {
   })
 }
 
-/** Returns the kept segments among hashes; an unusable cache has none. */
+/**
+ * Returns the segments among hashes kept for owner; an unusable cache has
+ * none.
+ */
 export async function readCachedSegments(
+  owner: number,
   hashes: readonly string[]
 ): Promise<Map<string, string>> {
   const found = new Map<string, string>()
@@ -91,7 +103,7 @@ export async function readCachedSegments(
     const store = transaction.objectStore(storeName)
     const now = Date.now()
     for (const hash of new Set(hashes)) {
-      const request = store.get(hash)
+      const request = store.get([owner, hash])
       request.addEventListener('success', () => {
         const value = request.result as CachedSegment | undefined
         if (!value) return
@@ -106,8 +118,12 @@ export async function readCachedSegments(
   return found
 }
 
-/** Keeps segments, dropping the least recently used beyond the limit. */
+/**
+ * Keeps segments for owner, dropping the least recently used beyond the
+ * limit.
+ */
 export async function writeCachedSegments(
+  owner: number,
   segments: ReadonlyMap<string, string>
 ): Promise<void> {
   if (!segments.size) return
@@ -115,7 +131,9 @@ export async function writeCachedSegments(
   const transaction = db.transaction(storeName, 'readwrite')
   const store = transaction.objectStore(storeName)
   const now = Date.now()
-  for (const [hash, text] of segments) store.put({ hash, text, used: now })
+  for (const [hash, text] of segments) {
+    store.put({ owner, hash, text, used: now } satisfies CachedSegment)
+  }
   const count = store.count()
   count.addEventListener('success', () => {
     let excess = count.result - SEGMENT_CACHE_LIMIT
@@ -129,5 +147,13 @@ export async function writeCachedSegments(
       current.continue()
     })
   })
+  await finished(transaction)
+}
+
+/** Removes every kept segment, as signing out does. */
+export async function clearCachedSegments(): Promise<void> {
+  const db = await openDatabase()
+  const transaction = db.transaction(storeName, 'readwrite')
+  transaction.objectStore(storeName).clear()
   await finished(transaction)
 }

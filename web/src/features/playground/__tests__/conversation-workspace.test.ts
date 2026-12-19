@@ -515,8 +515,10 @@ it('saves a conversation kept in cloud storage as a whole document of segments, 
   rows.set(1, { ...savedRow(1), storage: 's3' })
   vi.spyOn(segments, 'segmentsSupported').mockReturnValue(true)
   const sent: conversationsApi.ConversationWrite[] = []
+  const owners: number[] = []
   vi.spyOn(conversationsApi, 'writeConversationSegments').mockImplementation(
-    async (id, write) => {
+    async (id, owner, write) => {
+      owners.push(owner)
       sent.push(structuredClone(write))
       const previous = rows.get(id)
       assert(previous)
@@ -554,6 +556,7 @@ it('saves a conversation kept in cloud storage as a whole document of segments, 
 
   expect(patches).toHaveLength(0)
   expect(sent).toHaveLength(1)
+  expect(owners).toEqual([client.owner])
   expect(sent[0].revision).toBe(1)
   expect(sent[0].title).toBe('Saved')
   expect(sent[0].document.messages.map((item) => item.key)).toEqual([
