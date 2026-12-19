@@ -6,6 +6,7 @@ package objectstore
 import (
 	"bytes"
 	"context"
+	"crypto/md5"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
@@ -16,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	v4 "github.com/aws/aws-sdk-go-v2/aws/signer/v4"
@@ -23,6 +25,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/smithy-go"
+	"github.com/aws/smithy-go/middleware"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 )
 
 // ImmutableCacheControl is set on every content-addressed object: its bytes
@@ -305,14 +309,55 @@ func (s *Store) Put(ctx context.Context, key string, data []byte, sha256Hex, con
 	return err
 }
 
-// DeleteKeys removes the current versions of objects. Missing objects are
+// DeleteKeys removes objects with all of their versions and delete markers,
+// so nothing of them can be restored from a versioned bucket. A bucket that
+// cannot list versions loses the current objects only. Missing objects are
 // not an error.
 func (s *Store) DeleteKeys(ctx context.Context, keys []string) error {
-	identifiers := make([]types.ObjectIdentifier, 0, len(keys))
+	var identifiers []types.ObjectIdentifier
 	for _, key := range keys {
-		identifiers = append(identifiers, types.ObjectIdentifier{Key: aws.String(key)})
+		keyVersions, err := s.keyVersions(ctx, key)
+		if err != nil {
+			if !versionsUnsupported(err) {
+				return err
+			}
+			keyVersions = nil
+		}
+		// A listing that misses the key, such as one that lags behind a new
+		// upload, must not leave the current object in place.
+		if len(keyVersions) == 0 {
+			keyVersions = []types.ObjectIdentifier{{Key: aws.String(key)}}
+		}
+		identifiers = append(identifiers, keyVersions...)
 	}
 	return s.deleteIdentifiers(ctx, identifiers)
+}
+
+// keyVersions lists every version and delete marker of exactly key; keys that
+// merely start with key are left out.
+func (s *Store) keyVersions(ctx context.Context, key string) ([]types.ObjectIdentifier, error) {
+	var identifiers []types.ObjectIdentifier
+	input := &s3.ListObjectVersionsInput{Bucket: aws.String(s.bucket), Prefix: aws.String(key)}
+	for {
+		page, err := s.client.ListObjectVersions(ctx, input)
+		if err != nil {
+			return nil, err
+		}
+		for _, version := range page.Versions {
+			if aws.ToString(version.Key) == key {
+				identifiers = append(identifiers, types.ObjectIdentifier{Key: version.Key, VersionId: version.VersionId})
+			}
+		}
+		for _, marker := range page.DeleteMarkers {
+			if aws.ToString(marker.Key) == key {
+				identifiers = append(identifiers, types.ObjectIdentifier{Key: marker.Key, VersionId: marker.VersionId})
+			}
+		}
+		if !aws.ToBool(page.IsTruncated) {
+			return identifiers, nil
+		}
+		input.KeyMarker, input.VersionIdMarker = page.NextKeyMarker, page.NextVersionIdMarker
+	}
 }
 
 // DeletePrefix removes every object under prefix with all of its versions and
@@ -424,9 +469,22 @@ func (s *Store) DeleteVersions(ctx context.Context, versions []ObjectVersion) er
 	return s.deleteIdentifiers(ctx, identifiers)
 }
 
+// versionsUnsupported reports a bucket that cannot list versions, so callers
+// fall back to the current objects. Credentials without s3:ListBucketVersions
+// get AccessDenied; then old versions of a versioned bucket stay behind.
 func versionsUnsupported(err error) bool {
 	var apiErr smithy.APIError
-	return errors.As(err, &apiErr) && (apiErr.ErrorCode() == "NotImplemented" || apiErr.ErrorCode() == "MethodNotAllowed")
+	if !errors.As(err, &apiErr) {
+		return false
+	}
+	switch apiErr.ErrorCode() {
+	case "NotImplemented", "MethodNotAllowed":
+		return true
+	case "AccessDenied":
+		common.SysLog(common.LogText("object storage cannot list object versions (access denied), so old versions could not be removed"))
+		return true
+	}
+	return false
 }
 
 // deleteIdentifiers deletes in batches of the 1000 objects S3 allows.
@@ -437,6 +495,10 @@ func (s *Store) deleteIdentifiers(ctx context.Context, identifiers []types.Objec
 		output, err := s.client.DeleteObjects(ctx, &s3.DeleteObjectsInput{
 			Bucket: aws.String(s.bucket),
 			Delete: &types.Delete{Objects: batch, Quiet: aws.Bool(true)},
+		}, func(options *s3.Options) {
+			options.APIOptions = append(options.APIOptions, func(stack *middleware.Stack) error {
+				return stack.Build.Add(contentMD5{}, middleware.After)
+			})
 		})
 		if err != nil {
 			return err
@@ -449,6 +511,31 @@ func (s *Store) deleteIdentifiers(ctx context.Context, identifiers []types.Objec
 		}
 	}
 	return nil
+}
+
+// contentMD5 sets Content-MD5 from the serialized body. S3 and many
+// S3-compatible stores require it on DeleteObjects, and the SDK only sends a
+// CRC32 checksum there.
+type contentMD5 struct{}
+
+func (contentMD5) ID() string { return "ObjectStoreContentMD5" }
+
+func (contentMD5) HandleBuild(ctx context.Context, in middleware.BuildInput, next middleware.BuildHandler) (middleware.BuildOutput, middleware.Metadata, error) {
+	request, ok := in.Request.(*smithyhttp.Request)
+	if !ok {
+		return middleware.BuildOutput{}, middleware.Metadata{}, fmt.Errorf("unexpected request type %T", in.Request)
+	}
+	hash := md5.New()
+	if stream := request.GetStream(); stream != nil {
+		if _, err := io.Copy(hash, stream); err != nil {
+			return middleware.BuildOutput{}, middleware.Metadata{}, err
+		}
+		if err := request.RewindStream(); err != nil {
+			return middleware.BuildOutput{}, middleware.Metadata{}, err
+		}
+	}
+	request.Header.Set("Content-MD5", base64.StdEncoding.EncodeToString(hash.Sum(nil)))
+	return next.HandleBuild(ctx, in)
 }
 
 // HeadBucket checks that the bucket is reachable with these credentials.

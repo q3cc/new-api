@@ -79,7 +79,8 @@ func Charge(ctx context.Context, userID int, direction Direction, objects []Obje
 		total += object.Size
 		fresh = append(fresh, seen)
 	}
-	if memoryQuota.used[counter]+total > limit {
+	// As with Redis, objects already charged in this window always fit.
+	if total > 0 && memoryQuota.used[counter]+total > limit {
 		return false, nil
 	}
 	memoryQuota.used[counter] += total
