@@ -130,7 +130,7 @@ func TestPlaygroundDatabaseMatrix(t *testing.T) {
 						archived, err := ArchiveColdPlaygroundConversations(time.Now(), 10)
 						require.NoError(t, err)
 						assert.Equal(t, 1, archived)
-						restored, err := GetPlaygroundConversation(903, preserved.Id)
+						restored, err := GetPlaygroundConversation(903, preserved.Id, false)
 						require.NoError(t, err)
 						assert.JSONEq(t, string(preserved.Content), string(restored.Document))
 						assert.EqualValues(t, 4, restored.Revision)
@@ -279,7 +279,7 @@ func testPlaygroundOwnership(t *testing.T) {
 	repeated, err := CreatePlaygroundConversation(7, write)
 	require.NoError(t, err)
 	assert.Equal(t, row.Id, repeated.Id)
-	_, err = GetPlaygroundConversation(8, row.Id)
+	_, err = GetPlaygroundConversation(8, row.Id, false)
 	require.ErrorIs(t, err, gorm.ErrRecordNotFound)
 	write.Revision = 1
 	write.OperationId = "ownership-save-01"
@@ -357,7 +357,7 @@ func testPlaygroundConcurrentSave(t *testing.T) {
 	}
 	assert.Equal(t, 1, succeeded)
 	assert.Equal(t, 1, conflicted)
-	saved, err := GetPlaygroundConversation(10, row.Id)
+	saved, err := GetPlaygroundConversation(10, row.Id, false)
 	require.NoError(t, err)
 	assert.Equal(t, int64(2), saved.Revision)
 
@@ -382,7 +382,7 @@ func testPlaygroundConcurrentSave(t *testing.T) {
 	assert.True(t, interleaved)
 	assert.Equal(t, int64(3), result.Revision)
 	assert.JSONEq(t, string(first.Document), string(result.Document), "the writer keeps the document it sent")
-	latest, err := GetPlaygroundConversation(10, row.Id)
+	latest, err := GetPlaygroundConversation(10, row.Id, false)
 	require.NoError(t, err)
 	assert.Equal(t, int64(4), latest.Revision)
 	assert.Contains(t, string(latest.Document), "later writer")
@@ -437,6 +437,10 @@ func testPlaygroundPatch(t *testing.T) {
 	replay, err := PatchPlaygroundConversation(40, row.Id, patch)
 	require.NoError(t, err)
 	assert.Equal(t, patched.Revision, replay.Revision, "the same operation is applied once")
+	changed := patch
+	changed.Patch = map[string]json.RawMessage{"draft": json.RawMessage(`"different draft"`)}
+	_, err = PatchPlaygroundConversation(40, row.Id, changed)
+	require.ErrorIs(t, err, ErrPlaygroundConflict, "a replay cannot change the operation's content")
 	_, err = PatchPlaygroundConversation(40, row.Id, PlaygroundPatch{OperationId: "patch-stale-0001", Revision: row.Revision, Patch: map[string]json.RawMessage{"draft": json.RawMessage(`"stale"`)}})
 	require.ErrorIs(t, err, ErrPlaygroundConflict)
 	_, err = PatchPlaygroundConversation(41, row.Id, PlaygroundPatch{OperationId: "patch-other-user", Revision: patched.Revision, Patch: map[string]json.RawMessage{"draft": json.RawMessage(`"mine"`)}})
@@ -471,7 +475,7 @@ func testPlaygroundPatch(t *testing.T) {
 		return json.RawMessage(`{"key":"` + key + `","from":"assistant","status":"complete","versions":[{"id":"` + key + `-v","content":"` + content + `"}]}`)
 	}
 	stored := func(id int64) PlaygroundDocument {
-		detail, err := GetPlaygroundConversation(40, id)
+		detail, err := GetPlaygroundConversation(40, id, false)
 		require.NoError(t, err)
 		var document PlaygroundDocument
 		require.NoError(t, common.Unmarshal(detail.Document, &document))
@@ -569,7 +573,7 @@ func testPlaygroundImport(t *testing.T) {
 		}
 		id = value
 	}
-	row, err := GetPlaygroundConversation(20, id)
+	row, err := GetPlaygroundConversation(20, id, false)
 	require.NoError(t, err)
 	var doc PlaygroundDocument
 	require.NoError(t, common.Unmarshal(row.Document, &doc))
@@ -656,7 +660,7 @@ func testPlaygroundUpload(t *testing.T) {
 	again, err := CompletePlaygroundUpload(601, fingerprint, size)
 	require.NoError(t, err)
 	assert.Equal(t, result.ConversationId, again.ConversationId)
-	row, err := GetPlaygroundConversation(601, result.ConversationId)
+	row, err := GetPlaygroundConversation(601, result.ConversationId, false)
 	require.NoError(t, err)
 	assert.Contains(t, string(row.Document), strings.Repeat("中", 120000))
 	status, err = GetPlaygroundUpload(601, fingerprint, size)

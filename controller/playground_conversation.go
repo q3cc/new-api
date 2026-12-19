@@ -5,10 +5,12 @@ import (
 	"io"
 	"net/http"
 	"strconv"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/objectstore"
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 )
@@ -30,6 +32,17 @@ func playgroundError(c *gin.Context, err error) {
 		status, message = http.StatusBadRequest, common.NewMessage(err.Error())
 	case errors.As(err, &maxBytes), errors.Is(err, model.ErrPlaygroundTooLarge):
 		status, message = http.StatusRequestEntityTooLarge, common.NewMessage(model.ErrPlaygroundTooLarge.Error())
+	case errors.Is(err, model.ErrPlaygroundStorageDisabled):
+		common.ApiErrorStatus(c, http.StatusConflict, common.NewMessage(err.Error()), gin.H{"code": "OBJECT_STORAGE_DISABLED"})
+		return
+	case errors.Is(err, model.ErrPlaygroundSegmentMissing):
+		common.ApiErrorStatus(c, http.StatusConflict, common.NewMessage(err.Error()), gin.H{"code": "SEGMENT_MISSING"})
+		return
+	case errors.Is(err, model.ErrPlaygroundTransferLimit):
+		objectTransferLimitResponse(c)
+		return
+	case errors.Is(err, model.ErrPlaygroundStorageUnavailable):
+		status, message = http.StatusServiceUnavailable, common.NewMessage(err.Error())
 	}
 	common.ApiErrorStatus(c, status, message)
 }
@@ -68,9 +81,13 @@ func ListPlaygroundConversations(c *gin.Context) {
 	common.ApiSuccess(c, page)
 }
 
+// GetPlaygroundConversation opens a conversation. A client that asks for
+// segments downloads the messages of a conversation kept in the bucket
+// itself; any other gets the whole document, which the server reads from the
+// bucket and counts against the user's daily download allowance.
 func GetPlaygroundConversation(c *gin.Context) {
 	id, _ := strconv.ParseInt(c.Param("id"), 10, 64)
-	row, err := model.GetPlaygroundConversation(c.GetInt("id"), id)
+	row, err := model.GetPlaygroundConversation(c.GetInt("id"), id, c.Query("segments") == "1")
 	if err != nil {
 		playgroundError(c, err)
 		return
@@ -194,4 +211,149 @@ func PlaygroundUploadComplete(c *gin.Context) {
 		return
 	}
 	common.ApiSuccess(c, result)
+}
+
+const playgroundSegmentBatch = 64
+
+// chargePlaygroundSegments counts segments against the user's daily download
+// allowance, answering the request when they do not fit.
+func chargePlaygroundSegments(c *gin.Context, userId int, id int64, segments []model.PlaygroundSegment) bool {
+	store := objectstore.ReadStore()
+	if store == nil {
+		playgroundError(c, model.ErrPlaygroundStorageUnavailable)
+		return false
+	}
+	charges := make([]objectstore.ObjectCharge, 0, len(segments))
+	for _, segment := range segments {
+		charges = append(charges, objectstore.ObjectCharge{Key: segment.ObjectKey(userId, id), Size: segment.Size})
+	}
+	return chargeObjectTransfer(c, userId, objectstore.Download, charges, store)
+}
+
+// SignPlaygroundSegments signs downloads of segments a conversation lists.
+func SignPlaygroundSegments(c *gin.Context) {
+	var request struct {
+		Hashes []string `json:"hashes"`
+	}
+	if !decodePlaygroundRequest(c, &request) {
+		return
+	}
+	if len(request.Hashes) == 0 || len(request.Hashes) > model.PlaygroundMaxSegments {
+		playgroundError(c, model.ErrPlaygroundInvalid)
+		return
+	}
+	id, _ := strconv.ParseInt(c.Param("id"), 10, 64)
+	userId := c.GetInt("id")
+	segments, err := model.GetPlaygroundSegments(userId, id)
+	if err != nil {
+		playgroundError(c, err)
+		return
+	}
+	listed := make(map[string]model.PlaygroundSegment, len(segments))
+	for _, segment := range segments {
+		listed[segment.Hash] = segment
+	}
+	wanted := make([]model.PlaygroundSegment, 0, len(request.Hashes))
+	for _, hash := range request.Hashes {
+		segment, ok := listed[hash]
+		if !ok {
+			// The conversation changed since the client read its list.
+			playgroundError(c, model.ErrPlaygroundConflict)
+			return
+		}
+		wanted = append(wanted, segment)
+	}
+	if !chargePlaygroundSegments(c, userId, id, wanted) {
+		return
+	}
+	store := objectstore.ReadStore()
+	if store == nil {
+		playgroundError(c, model.ErrPlaygroundStorageUnavailable)
+		return
+	}
+	downloads := make(map[string]objectstore.SignedRequest, len(wanted))
+	for _, segment := range wanted {
+		download, err := store.PresignGet(c.Request.Context(), segment.ObjectKey(userId, id))
+		if err != nil {
+			playgroundError(c, model.ErrPlaygroundStorageUnavailable)
+			return
+		}
+		downloads[segment.Hash] = download
+	}
+	common.ApiSuccess(c, gin.H{"downloads": downloads})
+}
+
+// IntentPlaygroundSegments signs uploads of the segments a client is about to
+// commit. A segment the conversation already lists needs no upload; the
+// answer gives it as listed, for the client to commit unchanged.
+func IntentPlaygroundSegments(c *gin.Context) {
+	var request struct {
+		Segments []model.PlaygroundSegment `json:"segments"`
+	}
+	if !decodePlaygroundRequest(c, &request) {
+		return
+	}
+	if len(request.Segments) == 0 || len(request.Segments) > playgroundSegmentBatch {
+		playgroundError(c, model.ErrPlaygroundInvalid)
+		return
+	}
+	id, _ := strconv.ParseInt(c.Param("id"), 10, 64)
+	userId := c.GetInt("id")
+	segments, err := model.GetPlaygroundSegments(userId, id)
+	if err != nil {
+		playgroundError(c, err)
+		return
+	}
+	store := objectstore.PlaygroundStore()
+	if segments == nil || store == nil {
+		// Only a conversation kept in the bucket takes uploaded segments.
+		playgroundError(c, model.ErrPlaygroundStorageDisabled)
+		return
+	}
+	listed := make(map[string]model.PlaygroundSegment, len(segments))
+	for _, segment := range segments {
+		listed[segment.Hash] = segment
+	}
+	type intent struct {
+		Hash    string                     `json:"hash"`
+		Status  string                     `json:"status"`
+		Segment *model.PlaygroundSegment   `json:"segment,omitempty"`
+		Upload  *objectstore.SignedRequest `json:"upload,omitempty"`
+	}
+	intents := make([]intent, 0, len(request.Segments))
+	var charges []objectstore.ObjectCharge
+	var uploads []model.ObjectUpload
+	now := time.Now()
+	for _, segment := range request.Segments {
+		if existing, ok := listed[segment.Hash]; ok {
+			intents = append(intents, intent{Hash: segment.Hash, Status: "exists", Segment: &existing})
+			continue
+		}
+		if err := model.ValidatePlaygroundSegment(segment); err != nil {
+			playgroundError(c, err)
+			return
+		}
+		segment.Generation = common.GetUUID()
+		key := segment.ObjectKey(userId, id)
+		upload, err := store.PresignPut(c.Request.Context(), key, segment.Size, segment.Sha256, "application/json", "gzip")
+		if err != nil {
+			playgroundError(c, model.ErrPlaygroundStorageUnavailable)
+			return
+		}
+		intents = append(intents, intent{Hash: segment.Hash, Status: "upload", Segment: &segment, Upload: &upload})
+		charges = append(charges, objectstore.ObjectCharge{Key: key, Size: segment.Size})
+		uploads = append(uploads, model.ObjectUpload{
+			UserId: userId, Purpose: model.ObjectUploadPlaygroundSegment, ObjectKey: key,
+			Size: segment.Size, Sha256: segment.Sha256,
+			ExpiresAt: now.Add(store.TTL() + model.PlaygroundSegmentFreshness).Unix(), CreatedAt: now.Unix(),
+		})
+	}
+	if len(charges) > 0 && !chargeObjectTransfer(c, userId, objectstore.Upload, charges, store) {
+		return
+	}
+	if err := model.RecordObjectUploads(uploads); err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	common.ApiSuccess(c, gin.H{"segments": intents})
 }

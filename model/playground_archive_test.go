@@ -77,7 +77,7 @@ func testPlaygroundArchive(t *testing.T) {
 
 	t.Run("opening restores the document unchanged and records the opening", func(t *testing.T) {
 		before := time.Now().UnixMilli()
-		opened, err := GetPlaygroundConversation(owner, cold.Id)
+		opened, err := GetPlaygroundConversation(owner, cold.Id, false)
 		require.NoError(t, err)
 		assert.Equal(t, string(cold.Document), string(opened.Document))
 		assert.Zero(t, opened.ArchivedAt)
@@ -95,12 +95,12 @@ func testPlaygroundArchive(t *testing.T) {
 	t.Run("an opening is recorded at most hourly", func(t *testing.T) {
 		recent := time.Now().Add(-30 * time.Minute).UnixMilli()
 		require.NoError(t, DB.Model(&PlaygroundConversation{}).Where("id = ?", changedRecently.Id).Update("open_time", recent).Error)
-		_, err := GetPlaygroundConversation(owner, changedRecently.Id)
+		_, err := GetPlaygroundConversation(owner, changedRecently.Id, false)
 		require.NoError(t, err)
 		assert.Equal(t, recent, stored(changedRecently.Id).OpenTime)
 		earlier := time.Now().Add(-2 * time.Hour).UnixMilli()
 		require.NoError(t, DB.Model(&PlaygroundConversation{}).Where("id = ?", changedRecently.Id).Update("open_time", earlier).Error)
-		_, err = GetPlaygroundConversation(owner, changedRecently.Id)
+		_, err = GetPlaygroundConversation(owner, changedRecently.Id, false)
 		require.NoError(t, err)
 		assert.Greater(t, stored(changedRecently.Id).OpenTime, earlier)
 	})
@@ -184,9 +184,9 @@ func testPlaygroundArchive(t *testing.T) {
 		damaged := create("archive-damage-0001")
 		require.NoError(t, DB.Model(&PlaygroundConversation{}).Where("id = ?", damaged.Id).
 			Updates(map[string]any{"content": "", "archived_at": time.Now().UnixMilli(), "archived_content": LongBlob("not zstd")}).Error)
-		_, err := GetPlaygroundConversation(owner, damaged.Id)
+		_, err := GetPlaygroundConversation(owner, damaged.Id, false)
 		assert.ErrorIs(t, err, ErrPlaygroundDamaged)
-		_, err = GetPlaygroundConversation(owner+1, damaged.Id)
+		_, err = GetPlaygroundConversation(owner+1, damaged.Id, false)
 		assert.ErrorIs(t, err, gorm.ErrRecordNotFound, "ownership is checked first")
 	})
 }

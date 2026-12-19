@@ -8895,6 +8895,11 @@
     "Top-up bonus progress": "Progression du bonus de recharge",
     "Bonus {{bonus}}": "Bonus {{bonus}}",
     "Top up {{remaining}} more to reach {{amount}} for a total bonus of {{bonus}}": "Rechargez encore {{remaining}} pour atteindre {{amount}}, soit un bonus total de {{bonus}}",
-    "Top tier reached, all bonuses received": "Palier maximal atteint, tous les bonus ont été reçus"
+    "Top tier reached, all bonuses received": "Palier maximal atteint, tous les bonus ont été reçus",
+    "The value must be between {{min}} and {{max}}": "La valeur doit être comprise entre {{min}} et {{max}}",
+    "Cloud storage is unavailable. Try again later.": "Le stockage cloud est indisponible. Réessayez plus tard.",
+    "Cloud storage is not enabled on this site.": "Le stockage cloud n'est pas activé sur ce site.",
+    "Daily cloud transfer limit reached. Try again tomorrow.": "Limite quotidienne de transfert cloud atteinte. Réessayez demain.",
+    "A part of this conversation did not reach cloud storage. Save again.": "Une partie de cette conversation n'a pas atteint le stockage cloud. Enregistrez à nouveau."
   }
 }

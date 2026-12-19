@@ -16,7 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { isAxiosError } from 'axios'
+import { isAxiosError, type AxiosProgressEvent } from 'axios'
 import { z } from 'zod'
 
 import { api } from '@/lib/api'
@@ -34,6 +34,14 @@ import {
   DEFAULT_PARAMETER_ENABLED,
   IMPORTED_CONVERSATION_TITLE,
 } from './constants'
+import {
+  isSegmentListChanged,
+  loadSegmentMessages,
+  segmentsSupported,
+  shouldSaveThroughServer,
+  uploadSegmentMessages,
+  type ConversationSegment,
+} from './conversation-segments'
 import {
   messagesSchema,
   parameterEnabledSchema,
@@ -71,6 +79,8 @@ export type ConversationSummary = {
    * while; 0 while it is stored uncompressed. Opening it restores it.
    */
   archived_at?: number
+  /** 's3' once the server keeps the messages in cloud storage as segments. */
+  storage?: 'db' | 's3'
 }
 export type SavedConversation = ConversationSummary & {
   document: ConversationDocument
@@ -231,26 +241,68 @@ export async function listConversations(
   })
   return requireServerSuccess(res.data).data
 }
+/** Reads of a segment list that changes while the conversation opens. */
+const SEGMENT_LIST_ATTEMPTS = 3
 /**
- * Fetches a conversation; onProgress receives the bytes of the response read
- * so far.
+ * Fetches a conversation of the owner; onProgress receives the bytes of the
+ * response read so far.
  */
 export async function getConversation(
   id: number,
+  owner: number,
   signal?: AbortSignal,
   onProgress?: (loaded: number) => void
 ) {
-  const res = await api.get<Envelope<SavedConversation>>(`${path}/${id}`, {
+  const config = {
     signal,
     // The response is gzip-encoded without a length, so XMLHttpRequest
     // cannot tell how far it is. The fetch adapter counts the decoded bytes
     // as they arrive, which the document size in the list puts in proportion.
     // Where fetch cannot stream, XMLHttpRequest still loads the conversation.
     ...(onProgress && {
-      adapter: ['fetch', 'xhr'],
-      onDownloadProgress: (event) => onProgress(event.loaded),
+      adapter: ['fetch', 'xhr'] as ('fetch' | 'xhr')[],
+      onDownloadProgress: (event: AxiosProgressEvent) =>
+        onProgress(event.loaded),
     }),
-  })
+  }
+  // A conversation kept in cloud storage comes as its segment list, which
+  // the browser downloads itself; any other comes whole. A save between
+  // reading the list and signing it replaces segments, so the list is read
+  // again a few times before the server reads the segments instead.
+  for (
+    let attempt = 1;
+    segmentsSupported() && attempt <= SEGMENT_LIST_ATTEMPTS;
+    attempt++
+  ) {
+    const res = await api.get<
+      Envelope<SavedConversation & { segments?: ConversationSegment[] }>
+    >(`${path}/${id}`, { ...config, params: { segments: 1 } })
+    const row = requireServerSuccess(res.data).data
+    if (!row.segments) return parseConversation(row)
+    try {
+      const messages = await loadSegmentMessages(
+        id,
+        owner,
+        row.segments,
+        signal,
+        onProgress
+      )
+      const { segments: _segments, ...rest } = row
+      return parseConversation({
+        ...rest,
+        document: { ...row.document, messages: messages as Message[] },
+      })
+    } catch (error) {
+      if (signal?.aborted) throw error
+      if (isSegmentListChanged(error)) continue
+      if (!shouldSaveThroughServer(error)) throw error
+      break
+    }
+  }
+  const res = await api.get<Envelope<SavedConversation>>(
+    `${path}/${id}`,
+    config
+  )
   return parseConversation(requireServerSuccess(res.data).data)
 }
 /** The server's own wording for a document over its 8MB limit. */
@@ -283,6 +335,7 @@ function summaryOf(saved: ConversationSummary): ConversationSummary {
     revision: saved.revision,
     create_time: saved.create_time,
     update_time: saved.update_time,
+    storage: saved.storage,
   }
 }
 
@@ -302,6 +355,41 @@ export async function writeConversation(
           config
         )
   return summaryOf(requireServerSuccess(res.data).data)
+}
+/**
+ * Saves a whole conversation the server keeps in cloud storage: the browser
+ * uploads the segments that changed and the server records the list. When
+ * the bucket cannot be used, the server stores the whole document itself.
+ */
+export async function writeConversationSegments(
+  id: number,
+  owner: number,
+  write: ConversationWrite,
+  signal?: AbortSignal
+) {
+  serializeWithinLimit(write)
+  let segments: ConversationSegment[]
+  try {
+    segments = await uploadSegmentMessages(
+      id,
+      owner,
+      write.document.messages,
+      signal
+    )
+    const res = await api.put<Envelope<ConversationSummary>>(
+      `${path}/${id}`,
+      JSON.stringify({
+        ...write,
+        document: { ...write.document, messages: [] },
+        segments,
+      }),
+      savedConfig(signal)
+    )
+    return summaryOf(requireServerSuccess(res.data).data)
+  } catch (error) {
+    if (signal?.aborted || !shouldSaveThroughServer(error)) throw error
+  }
+  return writeConversation(id, write, signal)
 }
 export async function patchConversation(
   id: number,

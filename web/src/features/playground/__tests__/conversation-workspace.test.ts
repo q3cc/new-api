@@ -23,6 +23,7 @@ import { afterEach, assert, beforeEach, expect, it, vi } from 'vitest'
 import { api } from '@/lib/api'
 import { useAuthStore } from '@/stores/auth-store'
 
+import * as segments from '../conversation-segments'
 import * as conversationsApi from '../conversations-api'
 import {
   emptyConversationDocument,
@@ -508,6 +509,64 @@ it('patches only the changed settings while the messages are unchanged and only 
     'message',
     'second',
   ])
+})
+
+it('saves a conversation kept in cloud storage as a whole document of segments, applying the patch to the saved copy', async () => {
+  rows.set(1, { ...savedRow(1), storage: 's3' })
+  vi.spyOn(segments, 'segmentsSupported').mockReturnValue(true)
+  const sent: conversationsApi.ConversationWrite[] = []
+  const owners: number[] = []
+  vi.spyOn(conversationsApi, 'writeConversationSegments').mockImplementation(
+    async (id, owner, write) => {
+      owners.push(owner)
+      sent.push(structuredClone(write))
+      const previous = rows.get(id)
+      assert(previous)
+      const saved = {
+        ...previous,
+        title: write.title,
+        document: write.document,
+        revision: previous.revision + 1,
+      }
+      rows.set(id, saved)
+      return {
+        id,
+        title: saved.title,
+        revision: saved.revision,
+        create_time: 1,
+        update_time: 2,
+        storage: 's3',
+      }
+    }
+  )
+  const client = workspace()
+  const key = (await client.open(1)) ?? ''
+  client.update(key, (row) => ({
+    ...row,
+    document: {
+      ...row.document,
+      messages: [
+        ...row.document.messages,
+        { ...message('reply'), key: 'second' },
+      ],
+    },
+  }))
+
+  expect(await client.flush(key)).toBe(true)
+
+  expect(patches).toHaveLength(0)
+  expect(sent).toHaveLength(1)
+  expect(owners).toEqual([client.owner])
+  expect(sent[0].revision).toBe(1)
+  expect(sent[0].title).toBe('Saved')
+  expect(sent[0].document.messages.map((item) => item.key)).toEqual([
+    'message',
+    'second',
+  ])
+  expect(client.getSnapshot().entries[key].row).toMatchObject({
+    revision: 2,
+    storage: 's3',
+  })
 })
 
 it('uploads only the messages from the first change when a turn is sent, completed or an earlier message is edited', async () => {

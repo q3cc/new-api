@@ -895,5 +895,15 @@
   "playground archive failed after %d conversations: %v": "操练场会话归档在处理 %d 个会话后失败: %v",
   "playground archive compressed %d conversations": "操练场会话归档已压缩 %d 个会话",
   "playground conversation %d was left uncompressed: its archive copy does not restore to the original": "操练场会话 %d 未压缩：压缩副本无法还原为原文",
-  "ticket webhook %s for ticket %d failed: %s": "工单 webhook %s（工单 %d）发送失败：%s"
+  "ticket webhook %s for ticket %d failed: %s": "工单 webhook %s（工单 %d）发送失败：%s",
+  "object storage bucket check failed: %v": "对象存储桶检查失败: %v",
+  "object upload cleanup failed: %v": "对象存储上传清理失败: %v",
+  "object deletion queue failed: %v": "对象存储删除队列执行失败: %v",
+  "object deletion attempt %d failed: %v": "对象存储第 %d 次删除失败: %v",
+  "playground segment upload failed: %v": "操练场分段上传失败: %v",
+  "playground segment check failed: %v": "操练场分段校验失败: %v",
+  "playground segment download failed: %v": "操练场分段下载失败: %v",
+  "playground conversation %d stays in the database: %v": "操练场会话 %d 暂留数据库: %v",
+  "moving content to object storage failed: %v": "内容迁移到对象存储失败: %v",
+  "playground segment sweep failed: %v": "操练场分段清理失败: %v"
 }

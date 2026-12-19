@@ -86,8 +86,12 @@ func (b *LongBlob) Scan(src any) error {
 	return nil
 }
 
-// document returns the stored document, decompressing an archived one.
+// document returns the stored document, decompressing an archived one or
+// assembling one kept in the bucket.
 func (row *PlaygroundConversation) document() (json.RawMessage, error) {
+	if row.Storage == StorageObject {
+		return row.objectDocument()
+	}
 	if row.ArchivedAt == 0 {
 		return json.RawMessage(row.Content), nil
 	}
@@ -106,6 +110,8 @@ func playgroundPlainColumns(document []byte) map[string]any {
 		"content_bytes":    len(document),
 		"archived_at":      0,
 		"archived_content": gorm.Expr("NULL"),
+		"storage":          StorageDatabase,
+		"segments":         gorm.Expr("NULL"),
 	}
 }
 
@@ -192,7 +198,7 @@ func ArchiveColdPlaygroundConversations(now time.Time, limit int) (int, error) {
 
 // playgroundColdCondition selects conversations stored uncompressed and
 // neither changed nor opened since a cutoff, given twice.
-const playgroundColdCondition = "archived_at = 0 AND update_time < ? AND open_time < ?"
+const playgroundColdCondition = "storage = 'db' AND archived_at = 0 AND update_time < ? AND open_time < ?"
 
 // archivePlaygroundConversation compresses the document of row, read
 // earlier, unless the conversation has been saved or opened since.

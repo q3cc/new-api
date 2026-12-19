@@ -182,7 +182,7 @@ it('loads and resaves every message when historical errors contain numeric or ma
     },
   }))
 
-  const loaded = await getConversation(41)
+  const loaded = await getConversation(41, 1)
   expect(loaded.document.messages).toHaveLength(20)
   expect(loaded.document.messages[1].errorCode).toBe('402')
   expect(loaded.document.messages[11].errorCode).toBe('402')

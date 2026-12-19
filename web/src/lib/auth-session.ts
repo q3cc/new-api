@@ -2,7 +2,6 @@ import type { QueryClient } from '@tanstack/react-query'
 import axios from 'axios'
 import { t } from 'i18next'
 
-import { publishAuthSessionEvent } from '@/lib/auth-session-sync'
 /*
 Copyright (C) 2023-2026 QuantumNous
 
@@ -21,6 +20,8 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { clearCachedSegments } from '@/features/playground/lib/storage/segment-cache'
+import { publishAuthSessionEvent } from '@/lib/auth-session-sync'
 import { getDevAuthBundle, isDevAuthSession } from '@/lib/dev-auth'
 import { hasSessionHint } from '@/lib/session-hint'
 import {
@@ -190,6 +191,8 @@ export function clearAuthentication(
   bootstrapState: AuthBootstrapState = 'complete'
 ): void {
   const sid = useAuthStore.getState().auth.session?.sid
+  // Conversations the signed-out user opened do not stay on this device.
+  void clearCachedSegments().catch(() => {})
   authEpoch += 1
   useAuthStore.getState().auth.reset(bootstrapState)
   if (synchronizeTabs && sid) {

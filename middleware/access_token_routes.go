@@ -56,6 +56,8 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"PATCH /api/playground/conversations/:id":                                accessTokenSessionRule,
 	"POST /pg/chat/completions":                                              accessTokenSessionRule,
 	"DELETE /api/playground/conversations/:id":                               accessTokenSessionRule,
+	"POST /api/playground/conversations/:id/segments/intent":                 accessTokenSessionRule,
+	"POST /api/playground/conversations/:id/segments/sign":                   accessTokenSessionRule,
 	"GET /api/trial-credit/types":                                            accessTokenScopeRule("user:read"),
 	"GET /api/trial-credit/config":                                           accessTokenScopeRule("option:read"),
 	"PUT /api/trial-credit/config":                                           accessTokenScopeRule("option:write"),
@@ -97,6 +99,7 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	// Synced chats belong to a signed-in client or browser, not to scripts.
 	"GET /api/user/chat-sessions":                  accessTokenSessionRule,
 	"POST /api/user/chat-sessions/fetch":           accessTokenSessionRule,
+	"POST /api/user/chat-sessions/intent":          accessTokenSessionRule,
 	"PUT /api/user/chat-sessions":                  accessTokenSessionRule,
 	"DELETE /api/user/chat-sessions/:session_id":   accessTokenSessionRule,
 	"GET /api/user/self/groups":                    accessTokenScopeRule("profile:read"),

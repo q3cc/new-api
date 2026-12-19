@@ -400,6 +400,8 @@ func migrateDB() error {
 		&ClientDeviceAuthorization{},
 		&ClientDevice{},
 		&ChatSyncSession{},
+		&ObjectUpload{},
+		&ObjectDeletion{},
 	)
 	if err != nil {
 		return err

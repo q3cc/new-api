@@ -8895,6 +8895,11 @@
     "Top-up bonus progress": "Прогресс бонуса за пополнение",
     "Bonus {{bonus}}": "Бонус {{bonus}}",
     "Top up {{remaining}} more to reach {{amount}} for a total bonus of {{bonus}}": "Пополните ещё на {{remaining}}, чтобы достичь {{amount}} и получить бонус {{bonus}} в сумме",
-    "Top tier reached, all bonuses received": "Достигнут высший уровень, все бонусы получены"
+    "Top tier reached, all bonuses received": "Достигнут высший уровень, все бонусы получены",
+    "The value must be between {{min}} and {{max}}": "Значение должно быть от {{min}} до {{max}}",
+    "Cloud storage is unavailable. Try again later.": "Облачное хранилище недоступно. Повторите попытку позже.",
+    "Cloud storage is not enabled on this site.": "Облачное хранилище на этом сайте не включено.",
+    "Daily cloud transfer limit reached. Try again tomorrow.": "Достигнут дневной лимит облачной передачи. Повторите попытку завтра.",
+    "A part of this conversation did not reach cloud storage. Save again.": "Часть этого диалога не попала в облачное хранилище. Сохраните ещё раз."
   }
 }

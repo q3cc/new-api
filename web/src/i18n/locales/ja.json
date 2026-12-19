@@ -8895,6 +8895,11 @@
     "Top-up bonus progress": "チャージボーナスの進捗",
     "Bonus {{bonus}}": "ボーナス {{bonus}}",
     "Top up {{remaining}} more to reach {{amount}} for a total bonus of {{bonus}}": "あと {{remaining}} チャージで {{amount}} に到達、ボーナス合計 {{bonus}}",
-    "Top tier reached, all bonuses received": "最高ランクに到達、すべてのボーナスを獲得済み"
+    "Top tier reached, all bonuses received": "最高ランクに到達、すべてのボーナスを獲得済み",
+    "The value must be between {{min}} and {{max}}": "値は {{min}} から {{max}} の間で指定してください",
+    "Cloud storage is unavailable. Try again later.": "クラウドストレージは現在利用できません。しばらくしてから再試行してください。",
+    "Cloud storage is not enabled on this site.": "このサイトではクラウドストレージが有効になっていません。",
+    "Daily cloud transfer limit reached. Try again tomorrow.": "本日のクラウド転送上限に達しました。明日もう一度お試しください。",
+    "A part of this conversation did not reach cloud storage. Save again.": "この会話の一部がクラウドストレージに届きませんでした。もう一度保存してください。"
   }
 }
