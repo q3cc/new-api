@@ -405,3 +405,119 @@ func TestPasswordResetUsesStoredEmailAndSingleUseToken(t *testing.T) {
 	ResetPassword(ctx)
 	assert.Contains(t, resp.Body.String(), `"success":false`)
 }
+
+func TestPasswordResetLinkFollowsTheConfiguredSiteOfTheRequest(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	require.NoError(t, db.AutoMigrate(&model.User{}, &model.UserSession{}))
+	previousDB, previousRedis := model.DB, common.RedisEnabled
+	previousServerAddress, previousAlternates := system_setting.ServerAddress, system_setting.SiteAlternateAddresses
+	model.DB, common.RedisEnabled = db, false
+	system_setting.ServerAddress = "https://main.example"
+	system_setting.SiteAlternateAddresses = "https://backup.example/\nhttps://mirror.example:8443, https://path.example/app\nhttps://bad.example?x=1"
+	t.Cleanup(func() {
+		model.DB = previousDB
+		common.RedisEnabled = previousRedis
+		system_setting.ServerAddress = previousServerAddress
+		system_setting.SiteAlternateAddresses = previousAlternates
+		common.DeleteKey("member@example.com", common.PasswordResetPurpose)
+	})
+
+	passwordHash, err := common.HashAccountPassword("OriginalPass123!")
+	require.NoError(t, err)
+	member := model.User{
+		Username:    "member",
+		Password:    passwordHash,
+		Email:       "member@example.com",
+		AffCode:     "mem1",
+		Status:      common.UserStatusEnabled,
+		AuthVersion: 1,
+	}
+	require.NoError(t, db.Create(&member).Error)
+
+	var deliveredHTML string
+	configureEmailDelivery(t, map[string]string{
+		"EmailProvider": "resend",
+		"ResendApiKey":  "test-key",
+		"ResendFrom":    "sender@example.com",
+	})
+	http.DefaultTransport = emailHTTPTransport(func(request *http.Request) (*http.Response, error) {
+		var body struct {
+			HTML string `json:"html"`
+		}
+		require.NoError(t, common.DecodeJson(request.Body, &body))
+		deliveredHTML = body.HTML
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"id":"email-1"}`)), Header: make(http.Header)}, nil
+	})
+	linkRe := regexp.MustCompile(`href='([^']*)/user/reset\?email=[^&']+&token=([0-9a-f]+)'`)
+	sendResetFrom := func(t *testing.T, host string) (base string, token string) {
+		deliveredHTML = ""
+		ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+		ctx.Request = httptest.NewRequest(http.MethodGet, "/api/reset_password?email="+url.QueryEscape(member.Email), nil)
+		ctx.Request.Host = host
+		SendPasswordResetEmail(ctx)
+		matches := linkRe.FindStringSubmatch(deliveredHTML)
+		require.Len(t, matches, 3, deliveredHTML)
+		return matches[1], matches[2]
+	}
+
+	for _, test := range []struct {
+		name string
+		host string
+		base string
+	}{
+		{name: "alternate site", host: "backup.example", base: "https://backup.example"},
+		{name: "alternate site with its default port in another case", host: "BACKUP.example:443", base: "https://backup.example"},
+		{name: "alternate site on its own port", host: "mirror.example:8443", base: "https://mirror.example:8443"},
+		{name: "alternate site under a path", host: "path.example", base: "https://path.example/app"},
+		{name: "primary site", host: "main.example", base: "https://main.example"},
+		{name: "unlisted host", host: "evil.example", base: "https://main.example"},
+		{name: "alternate host on another port", host: "mirror.example", base: "https://main.example"},
+		{name: "invalid alternate entry", host: "bad.example", base: "https://main.example"},
+		{name: "missing host", host: "", base: "https://main.example"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			base, _ := sendResetFrom(t, test.host)
+			assert.Equal(t, test.base, base)
+			assert.NotContains(t, deliveredHTML, "evil.example")
+		})
+	}
+
+	// A token mailed for an alternate site resets the password once, like any other.
+	_, token := sendResetFrom(t, "backup.example")
+	resp := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(resp)
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/api/user/reset", strings.NewReader(`{"email":"member@example.com","token":"`+token+`"}`))
+	ResetPassword(ctx)
+	assert.Contains(t, resp.Body.String(), `"success":true`)
+	resp = httptest.NewRecorder()
+	ctx, _ = gin.CreateTestContext(resp)
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/api/user/reset", strings.NewReader(`{"email":"member@example.com","token":"`+token+`"}`))
+	ResetPassword(ctx)
+	assert.Contains(t, resp.Body.String(), `"success":false`)
+}
+
+func TestSiteAlternateAddressesOptionRejectsAddressesALinkCannotUse(t *testing.T) {
+	for _, value := range []string{
+		"chatapi.example",
+		"ftp://chatapi.example",
+		"https://user:secret@chatapi.example",
+		"https://chatapi.example/?next=1",
+		"https://chatapi.example/#top",
+		"https://ok.example\nhttps://",
+	} {
+		t.Run(value, func(t *testing.T) {
+			configureEmailDelivery(t, map[string]string{"SiteAlternateAddresses": "https://kept.example"})
+			body, err := common.Marshal(OptionUpdateRequest{Key: "SiteAlternateAddresses", Value: value})
+			require.NoError(t, err)
+			response := httptest.NewRecorder()
+			context, _ := gin.CreateTestContext(response)
+			context.Request = httptest.NewRequest(http.MethodPut, "/api/option/", strings.NewReader(string(body)))
+			require.NotPanics(t, func() { UpdateOption(context) }, "an invalid list must fail before accessing storage")
+			assert.Contains(t, response.Body.String(), `"success":false`)
+			assert.Contains(t, response.Body.String(), `"message_key":"Enter an absolute HTTP(S) URL without credentials, query parameters, or fragments"`)
+			assert.Equal(t, "https://kept.example", common.OptionMap["SiteAlternateAddresses"])
+		})
+	}
+}

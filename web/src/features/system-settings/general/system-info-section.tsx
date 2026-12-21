@@ -44,11 +44,16 @@ import { SettingsPageFormActions } from '../components/settings-page-context'
 import { SettingsSection } from '../components/settings-section'
 import { useSettingsForm } from '../hooks/use-settings-form'
 import { useUpdateOption } from '../hooks/use-update-option'
+import {
+  isValidSiteAlternateAddresses,
+  splitSiteAlternateAddresses,
+} from './site-alternate-addresses'
 import { isValidTaskPublicAddress } from './task-public-address'
 
 const _systemInfoSchema = z.object({
   SystemName: z.string().min(1),
   ServerAddress: z.string().optional(),
+  SiteAlternateAddresses: z.string().refine(isValidSiteAlternateAddresses),
   TaskPublicAddress: z.string().refine(isValidTaskPublicAddress),
   Logo: z.string().url().optional().or(z.literal('')),
   Footer: z.string().optional(),
@@ -81,6 +86,9 @@ export function SystemInfoSection({ defaultValues }: SystemInfoSectionProps) {
   const normalizedDefaults: SystemInfoFormValues = {
     SystemName: normalizeValue(defaultValues.SystemName),
     ServerAddress: normalizeValue(defaultValues.ServerAddress),
+    SiteAlternateAddresses: normalizeValue(
+      defaultValues.SiteAlternateAddresses
+    ),
     TaskPublicAddress: normalizeValue(defaultValues.TaskPublicAddress),
     Logo: normalizeValue(defaultValues.Logo),
     Footer: normalizeValue(defaultValues.Footer),
@@ -100,6 +108,12 @@ export function SystemInfoSection({ defaultValues }: SystemInfoSectionProps) {
       error: () => t('System name is required'),
     }),
     ServerAddress: z.string().optional(),
+    SiteAlternateAddresses: z.string().refine(isValidSiteAlternateAddresses, {
+      error: () =>
+        t(
+          'Enter an absolute HTTP(S) URL without credentials, query parameters, or fragments'
+        ),
+    }),
     TaskPublicAddress: z.string().refine(isValidTaskPublicAddress, {
       error: () =>
         t(
@@ -132,6 +146,9 @@ export function SystemInfoSection({ defaultValues }: SystemInfoSectionProps) {
           let v = normalizeValue(value)
           if (key === 'ServerAddress' || key === 'TaskPublicAddress') {
             v = v.replace(/\/+$/, '')
+          }
+          if (key === 'SiteAlternateAddresses') {
+            v = splitSiteAlternateAddresses(v).join('\n')
           }
           await updateOption.mutateAsync({
             key,
@@ -185,6 +202,31 @@ export function SystemInfoSection({ defaultValues }: SystemInfoSectionProps) {
                     <FormDescription>
                       {t(
                         'The public URL of your server, used for OAuth callbacks, webhooks, and other external integrations'
+                      )}
+                    </FormDescription>
+                    <FormMessage />
+                  </FormItem>
+                )}
+              />
+
+              <FormField
+                control={form.control}
+                name='SiteAlternateAddresses'
+                render={({ field }) => (
+                  <FormItem>
+                    <FormLabel>{t('Alternate site addresses')}</FormLabel>
+                    <FormControl>
+                      <Textarea
+                        placeholder={
+                          'https://backup.example.com\nhttps://mirror.example.com'
+                        }
+                        rows={3}
+                        {...field}
+                      />
+                    </FormControl>
+                    <FormDescription>
+                      {t(
+                        'Other addresses of this site, one per line. A password reset requested from one of them is mailed a link to the same address; any other request gets the Server Address.'
                       )}
                     </FormDescription>
                     <FormMessage />

@@ -226,6 +226,15 @@ func UpdateOption(c *gin.Context) {
 			return
 		}
 	}
+	// Reset links are built on these addresses.
+	if option.Key == "SiteAlternateAddresses" {
+		for _, address := range system_setting.SplitSiteAddresses(option.Value.(string)) {
+			if _, ok := system_setting.ParseSiteAddress(address); !ok {
+				common.ApiErrorT(c, "Enter an absolute HTTP(S) URL without credentials, query parameters, or fragments")
+				return
+			}
+		}
+	}
 	if option.Key == "TaskPublicAddress" && option.Value.(string) != "" {
 		if err := service.ValidateTaskArtifactBaseURL(option.Value.(string)); err != nil {
 			common.ApiError(c, err)
