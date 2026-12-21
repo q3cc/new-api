@@ -430,11 +430,12 @@ func TestTrialGroupFundingCompatibility(t *testing.T) {
 	}
 }
 
-// A plan limited to some groups pays only for requests in those groups, and
-// an edit to the plan's groups applies to subscriptions bought before it.
-// Other requests use the wallet, and a cross-group retry stays inside the
-// groups the subscription paid for.
-func TestSubscriptionAllowedGroupsChooseFunding(t *testing.T) {
+// A plan limited to some groups pays only for requests in those groups and
+// never for requests in the groups it blocks; a plan with neither list pays
+// for every group. An edit to the plan's groups applies to subscriptions
+// bought before it. Other requests use the wallet, and a cross-group retry
+// stays inside the groups the subscription paid for.
+func TestSubscriptionGroupsChooseFunding(t *testing.T) {
 	db := setupChannelSelectAutoGroupsTest(t)
 	require.NoError(t, db.AutoMigrate(&model.User{}, &model.Option{}, &model.SubscriptionPlan{}, &model.UserSubscription{}, &model.SubscriptionPreConsumeRecord{}))
 	require.NoError(t, model.MigrateTrialCredit())
@@ -454,6 +455,7 @@ func TestSubscriptionAllowedGroupsChooseFunding(t *testing.T) {
 
 	type planSpec struct {
 		groups   model.SubscriptionGroups
+		blocked  model.SubscriptionGroups
 		overflow bool
 	}
 	for _, tc := range []struct {
@@ -462,11 +464,17 @@ func TestSubscriptionAllowedGroupsChooseFunding(t *testing.T) {
 		wantSubscription        int // index into plans, -1 for the wallet
 		wantRefused             bool
 	}{
-		{name: "vip plan pays a vip request", group: "vip", plans: []planSpec{{model.SubscriptionGroups{"vip"}, true}}, wantSubscription: 0},
-		{name: "vip plan leaves a default request to the wallet", group: "default", plans: []planSpec{{model.SubscriptionGroups{"vip"}, true}}, wantSubscription: -1},
-		{name: "vip plan without wallet fallback still leaves default to the wallet", group: "default", plans: []planSpec{{model.SubscriptionGroups{"vip"}, false}}, wantSubscription: -1},
-		{name: "unlimited plan pays after a vip plan is skipped", group: "default", plans: []planSpec{{model.SubscriptionGroups{"vip"}, true}, {nil, true}}, wantSubscription: 1},
-		{name: "subscription only refuses a group no plan covers", group: "default", preference: "subscription_only", plans: []planSpec{{model.SubscriptionGroups{"vip"}, true}}, wantRefused: true},
+		{name: "plan without groups pays a default request", group: "default", plans: []planSpec{{overflow: true}}, wantSubscription: 0},
+		{name: "vip plan pays a vip request", group: "vip", plans: []planSpec{{groups: model.SubscriptionGroups{"vip"}, overflow: true}}, wantSubscription: 0},
+		{name: "vip plan leaves a default request to the wallet", group: "default", plans: []planSpec{{groups: model.SubscriptionGroups{"vip"}, overflow: true}}, wantSubscription: -1},
+		{name: "vip plan without wallet fallback still leaves default to the wallet", group: "default", plans: []planSpec{{groups: model.SubscriptionGroups{"vip"}}}, wantSubscription: -1},
+		{name: "unlimited plan pays after a vip plan is skipped", group: "default", plans: []planSpec{{groups: model.SubscriptionGroups{"vip"}, overflow: true}, {overflow: true}}, wantSubscription: 1},
+		{name: "subscription only refuses a group no plan covers", group: "default", preference: "subscription_only", plans: []planSpec{{groups: model.SubscriptionGroups{"vip"}, overflow: true}}, wantRefused: true},
+		{name: "plan blocking default leaves a default request to the wallet", group: "default", plans: []planSpec{{blocked: model.SubscriptionGroups{"default"}, overflow: true}}, wantSubscription: -1},
+		{name: "plan blocking default still pays a vip request", group: "vip", plans: []planSpec{{blocked: model.SubscriptionGroups{"default"}, overflow: true}}, wantSubscription: 0},
+		{name: "plan blocking default without wallet fallback still leaves default to the wallet", group: "default", plans: []planSpec{{blocked: model.SubscriptionGroups{"default"}}}, wantSubscription: -1},
+		{name: "unlimited plan pays after a plan blocking default is skipped", group: "default", plans: []planSpec{{blocked: model.SubscriptionGroups{"default"}, overflow: true}, {overflow: true}}, wantSubscription: 1},
+		{name: "subscription only refuses a group every plan blocks", group: "default", preference: "subscription_only", plans: []planSpec{{blocked: model.SubscriptionGroups{"default"}, overflow: true}}, wantRefused: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			user := model.User{Username: "groups-" + strings.ReplaceAll(tc.name, " ", "-"), AffCode: tc.name, Group: "default", Quota: 1000}
@@ -479,11 +487,12 @@ func TestSubscriptionAllowedGroupsChooseFunding(t *testing.T) {
 				sub, err := model.CreateUserSubscriptionFromPlanTx(db, user.Id, &plan, "admin")
 				require.NoError(t, err)
 				// The groups are set after purchase, as an administrator edit would.
-				require.NoError(t, db.Model(&plan).Update("allowed_groups", spec.groups).Error)
+				require.NoError(t, db.Model(&plan).Updates(map[string]any{"allowed_groups": spec.groups, "blocked_groups": spec.blocked}).Error)
 				model.InvalidateSubscriptionPlanCache(plan.Id)
 				var stored model.SubscriptionPlan
 				require.NoError(t, db.First(&stored, plan.Id).Error)
 				assert.Equal(t, len(spec.groups), len(stored.AllowedGroups))
+				assert.Equal(t, len(spec.blocked), len(stored.BlockedGroups))
 				subs = append(subs, sub)
 			}
 			ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
@@ -500,9 +509,11 @@ func TestSubscriptionAllowedGroupsChooseFunding(t *testing.T) {
 			}
 			require.Nil(t, apiErr)
 			allowed, restricted := common.GetContextKeyType[[]string](ctx, constant.ContextKeyBillingAllowedGroups)
+			blocked, blocks := common.GetContextKeyType[[]string](ctx, constant.ContextKeyBillingBlockedGroups)
 			if tc.wantSubscription < 0 {
 				assert.Equal(t, BillingSourceWallet, session.funding.Source())
 				assert.False(t, restricted)
+				assert.False(t, blocks)
 				for _, sub := range subs {
 					var stored model.UserSubscription
 					require.NoError(t, db.First(&stored, sub.Id).Error)
@@ -517,6 +528,10 @@ func TestSubscriptionAllowedGroupsChooseFunding(t *testing.T) {
 			assert.Equal(t, len(tc.plans[tc.wantSubscription].groups) > 0, restricted)
 			if restricted {
 				assert.Equal(t, []string(tc.plans[tc.wantSubscription].groups), allowed)
+			}
+			assert.Equal(t, len(tc.plans[tc.wantSubscription].blocked) > 0, blocks)
+			if blocks {
+				assert.Equal(t, []string(tc.plans[tc.wantSubscription].blocked), blocked)
 			}
 		})
 	}
@@ -540,5 +555,26 @@ func TestSubscriptionAllowedGroupsChooseFunding(t *testing.T) {
 		require.NotNil(t, channel)
 		assert.Equal(t, 2302, channel.Id)
 		assert.Equal(t, "vip", group)
+	})
+
+	t.Run("cross-group retry skips the blocked groups", func(t *testing.T) {
+		const modelName = "blocked-groups-model"
+		createChannelSelectAutoGroupsChannel(t, db, 2311, "vip", modelName)
+		createChannelSelectAutoGroupsChannel(t, db, 2312, "default", modelName)
+		model.InitChannelCache()
+		ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+		ctx.Request = httptest.NewRequest("POST", "/v1/chat/completions", nil)
+		common.SetContextKey(ctx, constant.ContextKeyUserGroup, "default")
+		common.SetContextKey(ctx, constant.ContextKeyTokenAutoGroups, []string{"vip", "default"})
+		common.SetContextKey(ctx, constant.ContextKeyTokenCrossGroupRetry, true)
+		common.SetContextKey(ctx, constant.ContextKeyBillingBlockedGroups, []string{"vip"})
+		retry := 0
+
+		channel, group, err := CacheGetRandomSatisfiedChannel(&RetryParam{Ctx: ctx, TokenGroup: "auto", ModelName: modelName, RequestPath: "/v1/chat/completions", Retry: &retry})
+
+		require.NoError(t, err)
+		require.NotNil(t, channel)
+		assert.Equal(t, 2312, channel.Id)
+		assert.Equal(t, "default", group)
 	})
 }

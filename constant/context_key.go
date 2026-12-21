@@ -24,6 +24,9 @@ const (
 	// ContextKeyBillingAllowedGroups holds the groups the subscription paying
 	// for this request covers; a retry may only move to one of them.
 	ContextKeyBillingAllowedGroups ContextKey = "billing_allowed_groups"
+	// ContextKeyBillingBlockedGroups holds the groups the subscription paying
+	// for this request blocks; a retry may not move to one of them.
+	ContextKeyBillingBlockedGroups ContextKey = "billing_blocked_groups"
 
 	/* channel related keys */
 	ContextKeyChannelId                ContextKey = "channel_id"

@@ -299,9 +299,14 @@ it.each(['en', 'zh', 'zh-TW', 'fr', 'ru', 'ja', 'vi'])(
   }
 )
 
-it('shows the groups a plan and an active subscription pay for, and nothing for an unlimited plan', async () => {
+it('shows the groups a plan and an active subscription pay for or block, and nothing for an unlimited plan', async () => {
   await i18n.changeLanguage('zh')
-  const plan = (id: number, title: string, groups?: string[]) => ({
+  const plan = (
+    id: number,
+    title: string,
+    groups?: string[],
+    blocked?: string[]
+  ) => ({
     plan: {
       id,
       title,
@@ -313,6 +318,7 @@ it('shows the groups a plan and an active subscription pay for, and nothing for 
       price_amount: 10,
       max_purchase_per_user: 0,
       allowed_groups: groups,
+      blocked_groups: blocked,
     },
   })
   const sub = {
@@ -326,6 +332,7 @@ it('shows the groups a plan and an active subscription pay for, and nothing for 
       amount_total: 5000000,
       amount_used: 0,
       allowed_groups: ['vip'],
+      blocked_groups: ['default'],
     },
   }
   vi.spyOn(api, 'get').mockImplementation(async (url) => {
@@ -333,7 +340,11 @@ it('shows the groups a plan and an active subscription pay for, and nothing for 
       return {
         data: {
           success: true,
-          data: [plan(8, 'VIP Plan', ['vip', 'svip']), plan(9, 'Any Plan')],
+          data: [
+            plan(8, 'VIP Plan', ['vip', 'svip']),
+            plan(9, 'Any Plan'),
+            plan(10, 'No Default Plan', undefined, ['default', 'free']),
+          ],
         },
       }
     }
@@ -362,5 +373,8 @@ it('shows the groups a plan and an active subscription pay for, and nothing for 
   expect(await screen.findByText('可用分组: vip, svip')).toBeVisible()
   expect(screen.getByText('可用分组: vip')).toBeVisible()
   expect(screen.getAllByText(/可用分组/)).toHaveLength(2)
+  expect(screen.getByText('禁用分组: default, free')).toBeVisible()
+  expect(screen.getByText('禁用分组: default')).toBeVisible()
+  expect(screen.getAllByText(/禁用分组/)).toHaveLength(2)
   client.clear()
 })

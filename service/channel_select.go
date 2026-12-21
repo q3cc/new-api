@@ -135,6 +135,7 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 		// A subscription limited to some groups pays for this request, so a
 		// retry must not move to a group it does not cover.
 		paidGroups, paidGroupsOnly := common.GetContextKeyType[[]string](param.Ctx, constant.ContextKeyBillingAllowedGroups)
+		unpaidGroups, _ := common.GetContextKeyType[[]string](param.Ctx, constant.ContextKeyBillingBlockedGroups)
 
 		if lastGroupIndex, exists := common.GetContextKey(param.Ctx, constant.ContextKeyAutoGroupIndex); exists {
 			if idx, ok := lastGroupIndex.(int); ok {
@@ -157,7 +158,7 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 			logger.LogDebug(param.Ctx, "Auto selecting group: %s, priorityRetry: %d", autoGroup, priorityRetry)
 
 			var candidate *model.Channel
-			if !paidGroupsOnly || slices.Contains(paidGroups, autoGroup) {
+			if (!paidGroupsOnly || slices.Contains(paidGroups, autoGroup)) && !slices.Contains(unpaidGroups, autoGroup) {
 				var groupErr error
 				candidate, groupErr = model.GetRandomSatisfiedChannel(
 					autoGroup,

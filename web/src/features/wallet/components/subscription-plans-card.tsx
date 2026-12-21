@@ -421,6 +421,7 @@ export function SubscriptionPlansCard({
                     subscription?.status === 'active' && !isExpired
                   const nextResetTime = subscription?.next_reset_time ?? 0
                   const allowedGroups = subscription?.allowed_groups ?? []
+                  const blockedGroups = subscription?.blocked_groups ?? []
                   let statusBadge = (
                     <StatusBadge
                       label={t('Expired')}
@@ -492,6 +493,11 @@ export function SubscriptionPlansCard({
                           {`${t('Allowed groups')}: ${allowedGroups.join(', ')}`}
                         </div>
                       )}
+                      {blockedGroups.length > 0 && (
+                        <div className='text-muted-foreground mt-1'>
+                          {`${t('Blocked groups')}: ${blockedGroups.join(', ')}`}
+                        </div>
+                      )}
                       <div className='text-muted-foreground mt-1'>
                         {t('Total Quota')}:{' '}
                         {totalAmount > 0 ? (
@@ -561,6 +567,9 @@ export function SubscriptionPlansCard({
                   : null,
                 plan.allowed_groups?.length
                   ? `${t('Allowed groups')}: ${plan.allowed_groups.join(', ')}`
+                  : null,
+                plan.blocked_groups?.length
+                  ? `${t('Blocked groups')}: ${plan.blocked_groups.join(', ')}`
                   : null,
               ].filter(Boolean) as string[]
 

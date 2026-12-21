@@ -87,6 +87,7 @@ type SubscriptionFunding struct {
 	subscriptionId int
 	preConsumed    int64
 	allowedGroups  model.SubscriptionGroups
+	blockedGroups  model.SubscriptionGroups
 	settledDelta   int64
 	// 以下字段在 PreConsume 成功后填充，供 RelayInfo 同步使用
 	AmountTotal     int64
@@ -105,6 +106,7 @@ func (s *SubscriptionFunding) PreConsume(_ int) error {
 	}
 	s.subscriptionId = res.UserSubscriptionId
 	s.allowedGroups = res.AllowedGroups
+	s.blockedGroups = res.BlockedGroups
 	s.preConsumed = res.PreConsumed
 	s.AmountTotal = res.AmountTotal
 	s.AmountUsedAfter = res.AmountUsedAfter

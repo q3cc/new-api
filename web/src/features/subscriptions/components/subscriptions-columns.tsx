@@ -196,6 +196,25 @@ export function useSubscriptionsColumns(): ColumnDef<PlanRecord>[] {
         size: 160,
       },
       {
+        id: 'blocked_groups',
+        header: t('Blocked groups'),
+        meta: { mobileHidden: true },
+        cell: ({ row }) => {
+          const groups = row.original.plan.blocked_groups ?? []
+          if (groups.length === 0) {
+            return <span className='text-muted-foreground'>{t('None')}</span>
+          }
+          return (
+            <BadgeCell>
+              {groups.map((group) => (
+                <GroupBadge key={group} group={group} />
+              ))}
+            </BadgeCell>
+          )
+        },
+        size: 160,
+      },
+      {
         id: 'upgrade_group',
         header: t('Upgrade Group'),
         meta: { mobileHidden: true },

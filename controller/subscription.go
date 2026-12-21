@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"slices"
 	"strconv"
 	"strings"
 
@@ -198,7 +199,7 @@ func AdminCreateSubscriptionPlan(c *gin.Context) {
 			return
 		}
 	}
-	if !normalizePlanAllowedGroups(c, &req.Plan) {
+	if !normalizePlanGroups(c, &req.Plan) {
 		return
 	}
 	req.Plan.QuotaResetPeriod = model.NormalizeResetPeriod(req.Plan.QuotaResetPeriod)
@@ -275,7 +276,7 @@ func AdminUpdateSubscriptionPlan(c *gin.Context) {
 			return
 		}
 	}
-	if !normalizePlanAllowedGroups(c, &req.Plan) {
+	if !normalizePlanGroups(c, &req.Plan) {
 		return
 	}
 	req.Plan.QuotaResetPeriod = model.NormalizeResetPeriod(req.Plan.QuotaResetPeriod)
@@ -304,6 +305,7 @@ func AdminUpdateSubscriptionPlan(c *gin.Context) {
 			"upgrade_group":              req.Plan.UpgradeGroup,
 			"downgrade_group":            req.Plan.DowngradeGroup,
 			"allowed_groups":             req.Plan.AllowedGroups,
+			"blocked_groups":             req.Plan.BlockedGroups,
 			"quota_reset_period":         req.Plan.QuotaResetPeriod,
 			"quota_reset_custom_seconds": req.Plan.QuotaResetCustomSeconds,
 			"updated_at":                 common.GetTimestamp(),
@@ -327,19 +329,32 @@ func AdminUpdateSubscriptionPlan(c *gin.Context) {
 	common.ApiSuccess(c, nil)
 }
 
-// normalizePlanAllowedGroups trims and deduplicates the groups a plan pays
-// for and rejects one that does not exist.
-func normalizePlanAllowedGroups(c *gin.Context, plan *model.SubscriptionPlan) bool {
+// normalizePlanGroups trims and deduplicates the groups a plan allows and
+// blocks, and rejects a group that does not exist or is in both lists.
+func normalizePlanGroups(c *gin.Context, plan *model.SubscriptionPlan) bool {
 	ratios := ratio_setting.GetGroupRatioCopy()
-	groups, unknown := plan.AllowedGroups.Normalize(func(group string) bool {
+	exists := func(group string) bool {
 		_, ok := ratios[group]
 		return ok
-	})
+	}
+	allowed, unknown := plan.AllowedGroups.Normalize(exists)
 	if unknown != "" {
 		common.ApiErrorT(c, "Allowed group {{group}} does not exist", map[string]any{"group": unknown})
 		return false
 	}
-	plan.AllowedGroups = groups
+	blocked, unknown := plan.BlockedGroups.Normalize(exists)
+	if unknown != "" {
+		common.ApiErrorT(c, "Blocked group {{group}} does not exist", map[string]any{"group": unknown})
+		return false
+	}
+	for _, group := range blocked {
+		if slices.Contains(allowed, group) {
+			common.ApiErrorT(c, "Group {{group}} cannot be both allowed and blocked", map[string]any{"group": group})
+			return false
+		}
+	}
+	plan.AllowedGroups = allowed
+	plan.BlockedGroups = blocked
 	return true
 }
 

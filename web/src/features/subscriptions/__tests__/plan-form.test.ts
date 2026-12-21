@@ -16,11 +16,13 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import i18next from 'i18next'
 import { expect, it } from 'vitest'
 
 import {
   PLAN_FORM_DEFAULTS,
   formValuesToPlanPayload,
+  getPlanFormSchema,
   planToFormValues,
 } from '../lib/plan-form'
 import { subscriptionPlanSchema } from '../types'
@@ -37,6 +39,7 @@ const plan = subscriptionPlanSchema.parse({
   max_purchase_per_user: 0,
   total_amount: 0,
   allowed_groups: ['vip', 'svip'],
+  blocked_groups: ['default'],
 })
 
 it('keeps the allowed groups when a plan is edited and saved', () => {
@@ -57,4 +60,39 @@ it('treats a plan without allowed groups as paying for every group', () => {
   expect(
     formValuesToPlanPayload(PLAN_FORM_DEFAULTS).plan.allowed_groups
   ).toEqual([])
+})
+
+it('keeps the blocked groups when a plan is edited and saved', () => {
+  const values = planToFormValues(plan)
+
+  expect(values.blocked_groups).toEqual(['default'])
+  expect(formValuesToPlanPayload(values).plan.blocked_groups).toEqual([
+    'default',
+  ])
+})
+
+it('treats a plan without blocked groups as blocking none', () => {
+  const legacy = subscriptionPlanSchema.parse({ ...plan, blocked_groups: null })
+
+  expect(planToFormValues(legacy).blocked_groups).toEqual([])
+  expect(PLAN_FORM_DEFAULTS.blocked_groups).toEqual([])
+  expect(
+    formValuesToPlanPayload(PLAN_FORM_DEFAULTS).plan.blocked_groups
+  ).toEqual([])
+})
+
+it('rejects a group that is both allowed and blocked on the blocked groups field', () => {
+  const schema = getPlanFormSchema(i18next.t)
+  const values = {
+    ...planToFormValues(plan),
+    blocked_groups: ['default', 'svip'],
+  }
+
+  const result = schema.safeParse(values)
+
+  expect(result.success).toBe(false)
+  expect(result.error?.issues).toEqual([
+    expect.objectContaining({ path: ['blocked_groups'] }),
+  ])
+  expect(schema.safeParse(planToFormValues(plan)).success).toBe(true)
 })

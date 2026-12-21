@@ -488,6 +488,9 @@ func NewBillingSession(c *gin.Context, relayInfo *relaycommon.RelayInfo, preCons
 		if len(funding.allowedGroups) > 0 {
 			common.SetContextKey(c, constant.ContextKeyBillingAllowedGroups, []string(funding.allowedGroups))
 		}
+		if len(funding.blockedGroups) > 0 {
+			common.SetContextKey(c, constant.ContextKeyBillingBlockedGroups, []string(funding.blockedGroups))
+		}
 		return session, nil
 	}
 

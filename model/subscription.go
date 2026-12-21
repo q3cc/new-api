@@ -199,6 +199,10 @@ type SubscriptionPlan struct {
 	// Request groups the subscription quota pays for (empty = every group)
 	AllowedGroups SubscriptionGroups `json:"allowed_groups" gorm:"type:text"`
 
+	// Request groups the subscription quota never pays for, even when allowed
+	// (empty = none)
+	BlockedGroups SubscriptionGroups `json:"blocked_groups" gorm:"type:text"`
+
 	// Quota reset period for plan
 	QuotaResetPeriod        string `json:"quota_reset_period" gorm:"type:varchar(16);default:'never'"`
 	QuotaResetCustomSeconds int64  `json:"quota_reset_custom_seconds" gorm:"type:bigint;default:0"`
@@ -217,6 +221,12 @@ func (p *SubscriptionPlan) BeforeCreate(tx *gorm.DB) error {
 func (p *SubscriptionPlan) BeforeUpdate(tx *gorm.DB) error {
 	p.UpdatedAt = common.GetTimestamp()
 	return nil
+}
+
+// PaysForGroup reports whether the plan's subscription quota pays for a
+// request in group: the group must be allowed and not blocked.
+func (p *SubscriptionPlan) PaysForGroup(group string) bool {
+	return p.AllowedGroups.Allows(group) && !slices.Contains(p.BlockedGroups, group)
 }
 
 func (p *SubscriptionPlan) NormalizeDefaults() {
@@ -270,9 +280,8 @@ func GetSubscriptionOrderByTradeNo(tradeNo string) *SubscriptionOrder {
 	return &order
 }
 
-// User subscription instance
-// SubscriptionGroups lists the request groups a subscription pays for. It is
-// stored as a JSON array; an empty list means every group.
+// SubscriptionGroups lists request groups of a subscription plan, stored as a
+// JSON array.
 type SubscriptionGroups []string
 
 func (g SubscriptionGroups) Value() (driver.Value, error) {
@@ -309,7 +318,8 @@ func (g *SubscriptionGroups) Scan(value any) error {
 	return nil
 }
 
-// Allows reports whether the subscription pays for a request in group.
+// Allows reports whether an allow list admits group; an empty list admits
+// every group.
 func (g SubscriptionGroups) Allows(group string) bool {
 	return len(g) == 0 || slices.Contains(g, group)
 }
@@ -331,6 +341,7 @@ func (g SubscriptionGroups) Normalize(exists func(string) bool) (SubscriptionGro
 	return groups, ""
 }
 
+// User subscription instance
 type UserSubscription struct {
 	Id     int `json:"id"`
 	UserId int `json:"user_id" gorm:"index;index:idx_user_sub_active,priority:1"`
@@ -360,6 +371,9 @@ type UserSubscription struct {
 	// Request groups this subscription pays for, read from its plan so plan
 	// edits apply to existing subscriptions (empty = every group)
 	AllowedGroups SubscriptionGroups `json:"allowed_groups" gorm:"-"`
+
+	// Request groups this subscription never pays for, read from its plan
+	BlockedGroups SubscriptionGroups `json:"blocked_groups" gorm:"-"`
 
 	CreatedAt int64 `json:"created_at" gorm:"bigint"`
 	UpdatedAt int64 `json:"updated_at" gorm:"bigint"`
@@ -980,11 +994,11 @@ func GetAllActiveUserSubscriptions(userId int) ([]SubscriptionSummary, error) {
 // whose plan pays for requests in group. This is a lightweight existence check
 // to avoid heavy pre-consume transactions.
 func HasActiveUserSubscription(userId int, group string) (bool, error) {
-	subs, err := activeUserSubscriptionGroups(userId, nil)
+	plans, err := activeUserSubscriptionPlans(userId, nil)
 	if err != nil {
 		return false, err
 	}
-	return slices.ContainsFunc(subs, func(sub UserSubscription) bool { return sub.AllowedGroups.Allows(group) }), nil
+	return slices.ContainsFunc(plans, func(plan *SubscriptionPlan) bool { return plan.PaysForGroup(group) }), nil
 }
 
 // UserActiveSubscriptionsAllowWalletOverflow returns whether wallet balance may be used
@@ -992,18 +1006,18 @@ func HasActiveUserSubscription(userId int, group string) (bool, error) {
 // subscription for that group that disallows wallet overflow
 // (allow_wallet_overflow = false) blocks the fallback.
 func UserActiveSubscriptionsAllowWalletOverflow(userId int, group string) (bool, error) {
-	strict, err := activeUserSubscriptionGroups(userId, func(query *gorm.DB) *gorm.DB {
+	strict, err := activeUserSubscriptionPlans(userId, func(query *gorm.DB) *gorm.DB {
 		return query.Where("allow_wallet_overflow = ?", false)
 	})
 	if err != nil {
 		return false, err
 	}
-	return !slices.ContainsFunc(strict, func(sub UserSubscription) bool { return sub.AllowedGroups.Allows(group) }), nil
+	return !slices.ContainsFunc(strict, func(plan *SubscriptionPlan) bool { return plan.PaysForGroup(group) }), nil
 }
 
-// activeUserSubscriptionGroups loads the user's active subscriptions,
-// optionally narrowed by filter, with the groups their plans pay for.
-func activeUserSubscriptionGroups(userId int, filter func(*gorm.DB) *gorm.DB) ([]UserSubscription, error) {
+// activeUserSubscriptionPlans loads the plans of the user's active
+// subscriptions, optionally narrowed by filter, one entry per subscription.
+func activeUserSubscriptionPlans(userId int, filter func(*gorm.DB) *gorm.DB) ([]*SubscriptionPlan, error) {
 	if userId <= 0 {
 		return nil, errors.New("invalid userId")
 	}
@@ -1016,14 +1030,15 @@ func activeUserSubscriptionGroups(userId int, filter func(*gorm.DB) *gorm.DB) ([
 	if err := query.Find(&subs).Error; err != nil {
 		return nil, err
 	}
-	for i := range subs {
-		plan, err := GetSubscriptionPlanById(subs[i].PlanId)
+	plans := make([]*SubscriptionPlan, 0, len(subs))
+	for _, sub := range subs {
+		plan, err := GetSubscriptionPlanById(sub.PlanId)
 		if err != nil {
 			return nil, err
 		}
-		subs[i].AllowedGroups = plan.AllowedGroups
+		plans = append(plans, plan)
 	}
-	return subs, nil
+	return plans, nil
 }
 
 // GetAllUserSubscriptions returns all subscriptions (active and expired) for a user.
@@ -1050,6 +1065,7 @@ func buildSubscriptionSummaries(subs []UserSubscription) []SubscriptionSummary {
 		subCopy := sub
 		if plan, err := GetSubscriptionPlanById(sub.PlanId); err == nil {
 			subCopy.AllowedGroups = plan.AllowedGroups
+			subCopy.BlockedGroups = plan.BlockedGroups
 		}
 		result = append(result, SubscriptionSummary{
 			Subscription: &subCopy,
@@ -1270,6 +1286,7 @@ type SubscriptionPreConsumeResult struct {
 	AmountUsedBefore   int64
 	AmountUsedAfter    int64
 	AllowedGroups      SubscriptionGroups
+	BlockedGroups      SubscriptionGroups
 }
 
 // ExpireDueSubscriptions marks expired subscriptions and handles group downgrade.
@@ -1470,6 +1487,7 @@ func PreConsumeUserSubscription(requestId string, userId int, modelName string, 
 			returnValue.AmountUsedBefore = sub.AmountUsed
 			returnValue.AmountUsedAfter = sub.AmountUsed
 			returnValue.AllowedGroups = plan.AllowedGroups
+			returnValue.BlockedGroups = plan.BlockedGroups
 			return nil
 		}
 
@@ -1490,7 +1508,7 @@ func PreConsumeUserSubscription(requestId string, userId int, modelName string, 
 			if err != nil {
 				return err
 			}
-			if !plan.AllowedGroups.Allows(group) {
+			if !plan.PaysForGroup(group) {
 				continue
 			}
 			covered = true
@@ -1523,6 +1541,7 @@ func PreConsumeUserSubscription(requestId string, userId int, modelName string, 
 					returnValue.AmountUsedBefore = sub.AmountUsed
 					returnValue.AmountUsedAfter = sub.AmountUsed
 					returnValue.AllowedGroups = plan.AllowedGroups
+					returnValue.BlockedGroups = plan.BlockedGroups
 					return nil
 				}
 				return err
@@ -1537,6 +1556,7 @@ func PreConsumeUserSubscription(requestId string, userId int, modelName string, 
 			returnValue.AmountUsedBefore = usedBefore
 			returnValue.AmountUsedAfter = sub.AmountUsed
 			returnValue.AllowedGroups = plan.AllowedGroups
+			returnValue.BlockedGroups = plan.BlockedGroups
 			return nil
 		}
 		if !covered {
