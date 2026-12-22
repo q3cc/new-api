@@ -435,6 +435,31 @@ func UpdateOption(c *gin.Context) {
 				return
 			}
 		}
+	case "festive_theme_setting.periods":
+		// Unlike FestiveThemePeriods, a plain slice reports entries that do not decode.
+		var periods []operation_setting.FestiveThemePeriod
+		if err = common.UnmarshalJsonStr(option.Value.(string), &periods); err != nil || periods == nil {
+			common.ApiErrorT(c, "Invalid parameters")
+			return
+		}
+		for i, period := range periods {
+			if !slices.Contains(operation_setting.FestiveThemes, period.Theme) || period.StartTime <= 0 || period.EndTime <= 0 {
+				common.ApiErrorT(c, "Invalid parameters")
+				return
+			}
+			if period.EndTime <= period.StartTime {
+				common.ApiErrorT(c, "Each holiday theme period must end after it starts")
+				return
+			}
+			if slices.ContainsFunc(periods[:i], func(other operation_setting.FestiveThemePeriod) bool { return other.Theme == period.Theme }) {
+				common.ApiErrorT(c, "Each holiday theme can have only one period")
+				return
+			}
+			if slices.ContainsFunc(periods[:i], period.Overlaps) {
+				common.ApiErrorT(c, "Holiday theme periods must not overlap")
+				return
+			}
+		}
 	case "console_setting.api_info":
 		err = console_setting.ValidateConsoleSettings(option.Value.(string), "ApiInfo")
 		if err != nil {

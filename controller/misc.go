@@ -145,6 +145,11 @@ func GetStatus(c *gin.Context) {
 	if cs.FAQEnabled {
 		data["faq"] = console_setting.GetFAQ()
 	}
+	if festiveTheme := operation_setting.GetFestiveThemeSetting(); festiveTheme.Enabled {
+		if periods := festiveTheme.ValidPeriods(); len(periods) > 0 {
+			data["festive_theme"] = gin.H{"effects": festiveTheme.Effects, "periods": periods}
+		}
+	}
 
 	// Add enabled custom OAuth providers
 	customProviders := oauth.GetEnabledCustomProviders()

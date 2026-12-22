@@ -16,6 +16,8 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import type { FestiveTheme } from '@/lib/festive-theme'
+
 /**
  * Theme customization constants and types.
  *
@@ -189,4 +191,22 @@ export function resolveThemeFont(
     return PRESET_DEFAULT_FONT[preset] ?? 'system'
   }
   return font
+}
+
+/** Holiday palettes in theme-presets.css; never offered as a user choice. */
+const FESTIVE_PRESETS: Record<FestiveTheme, string> = {
+  christmas: 'festive-christmas',
+  new_year: 'festive-new-year',
+}
+
+/**
+ * The preset to put on the DOM. Holiday colors only stand in for the default
+ * preset, so a palette the user picked is left alone.
+ */
+export function resolveAppliedPreset(
+  preset: ThemePreset,
+  festiveTheme: FestiveTheme | null
+): string | null {
+  if (preset !== DEFAULT_THEME_CUSTOMIZATION.preset) return preset
+  return festiveTheme ? FESTIVE_PRESETS[festiveTheme] : null
 }

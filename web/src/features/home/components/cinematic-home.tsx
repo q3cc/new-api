@@ -33,10 +33,12 @@ import { AnimateInView } from '@/components/animate-in-view'
 import { CopyButton } from '@/components/copy-button'
 import { EmptyState } from '@/components/empty-state'
 import { ErrorState } from '@/components/error-state'
+import { FestiveGreeting } from '@/components/festive'
 import { PublicLayout } from '@/components/layout'
 import { Footer } from '@/components/layout/components/footer'
 import { LoadingState } from '@/components/loading-state'
 import { Button } from '@/components/ui/button'
+import { useFestiveHomeScene } from '@/context/festive-theme-provider'
 import { usePricingData } from '@/features/pricing/hooks/use-pricing-data'
 import { useStatus } from '@/hooks/use-status'
 import { useSystemConfig } from '@/hooks/use-system-config'
@@ -51,6 +53,7 @@ import { useWebglGlass } from '../hooks/use-webgl-glass'
 import { ConnectionExample } from './connection-example'
 
 export function CinematicHome(props: { isAuthenticated: boolean }) {
+  useFestiveHomeScene()
   const { t, i18n } = useTranslation()
   const { systemName } = useSystemConfig()
   const { status } = useStatus()
@@ -111,12 +114,15 @@ export function CinematicHome(props: { isAuthenticated: boolean }) {
           <section className='home-hero' aria-labelledby='home-title'>
             <canvas ref={orbitRef} className='home-orbit' aria-hidden='true' />
             <div className='home-hero-content'>
-              <p className='home-eyebrow'>
-                <span className='home-signal' />
-                {t('OpenAI compatible')}
-                <span aria-hidden='true'>/</span>
-                {t('Unified API Gateway')}
-              </p>
+              <div className='home-hero-top'>
+                <FestiveGreeting />
+                <p className='home-eyebrow'>
+                  <span className='home-signal' />
+                  {t('OpenAI compatible')}
+                  <span aria-hidden='true'>/</span>
+                  {t('Unified API Gateway')}
+                </p>
+              </div>
               <div className='home-title-stage'>
                 <h1 id='home-title' className='home-title'>
                   {systemName || 'New API'}

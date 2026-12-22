@@ -25,10 +25,12 @@ import {
   useState,
 } from 'react'
 
+import { useFestiveTheme } from '@/context/festive-theme-provider'
 import {
   CONTENT_LAYOUT_VALUES,
   type ContentLayout,
   DEFAULT_THEME_CUSTOMIZATION,
+  resolveAppliedPreset,
   resolveThemeFont,
   THEME_FONT_VALUES,
   THEME_PRESET_VALUES,
@@ -141,14 +143,16 @@ export function ThemeCustomizationProvider(props: {
     )
   )
 
+  const festiveTheme = useFestiveTheme().theme
+
   // Mirror state to the <body> via data-* attributes so theme-presets.css can
   // override CSS variables at the right cascade layer.
   useEffect(() => {
     applyAttribute(
       'data-theme-preset',
-      preset === DEFAULT_THEME_CUSTOMIZATION.preset ? null : preset
+      resolveAppliedPreset(preset, festiveTheme)
     )
-  }, [preset])
+  }, [preset, festiveTheme])
 
   // Resolve Auto into the preset font or the browser's sans-serif while
   // keeping an explicit Sans choice distinct from that browser fallback.

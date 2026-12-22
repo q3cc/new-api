@@ -155,6 +155,9 @@ export type SiteSettings = {
   'legal.privacy_policy': string
   HeaderNavModules: string
   SidebarModulesAdmin: string
+  'festive_theme_setting.enabled': boolean
+  'festive_theme_setting.effects': boolean
+  'festive_theme_setting.periods': string
 }
 
 export type AuthSettings = {

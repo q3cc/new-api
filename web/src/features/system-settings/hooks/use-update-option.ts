@@ -61,6 +61,9 @@ const STATUS_RELATED_KEYS = new Set([
   'human_verification.checkin_enabled',
   'human_verification.redemption_enabled',
   'human_verification.lottery_enabled',
+  'festive_theme_setting.enabled',
+  'festive_theme_setting.effects',
+  'festive_theme_setting.periods',
 ])
 
 const GROUP_RELATED_KEYS = new Set([

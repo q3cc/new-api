@@ -27,8 +27,10 @@ import {
 import { TanStackRouterDevtools } from '@tanstack/react-router-devtools'
 import { useEffect } from 'react'
 
+import { FestiveLayer } from '@/components/festive'
 import { NavigationProgress } from '@/components/navigation-progress'
 import { Toaster } from '@/components/ui/sonner'
+import { FestiveThemeProvider } from '@/context/festive-theme-provider'
 import { ThemeCustomizationProvider } from '@/context/theme-customization-provider'
 import { saveAffiliateCode } from '@/features/auth/lib/storage'
 import { GeneralError } from '@/features/errors/general-error'
@@ -93,17 +95,20 @@ function RootComponent() {
   )
 
   return (
-    <ThemeCustomizationProvider>
-      <NavigationProgress />
-      <Outlet />
-      <Toaster closeButton duration={5000} position='top-center' richColors />
-      {import.meta.env.MODE === 'development' && (
-        <>
-          <ReactQueryDevtools buttonPosition='bottom-left' />
-          <TanStackRouterDevtools position='bottom-right' />
-        </>
-      )}
-    </ThemeCustomizationProvider>
+    <FestiveThemeProvider>
+      <ThemeCustomizationProvider>
+        <NavigationProgress />
+        <Outlet />
+        <FestiveLayer />
+        <Toaster closeButton duration={5000} position='top-center' richColors />
+        {import.meta.env.MODE === 'development' && (
+          <>
+            <ReactQueryDevtools buttonPosition='bottom-left' />
+            <TanStackRouterDevtools position='bottom-right' />
+          </>
+        )}
+      </ThemeCustomizationProvider>
+    </FestiveThemeProvider>
   )
 }
 

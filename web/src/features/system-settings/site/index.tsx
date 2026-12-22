@@ -39,6 +39,9 @@ const defaultSiteSettings: SiteSettings = {
   'legal.privacy_policy': '',
   HeaderNavModules: '',
   SidebarModulesAdmin: '',
+  'festive_theme_setting.enabled': false,
+  'festive_theme_setting.effects': true,
+  'festive_theme_setting.periods': '[]',
 }
 
 export function SiteSettings() {

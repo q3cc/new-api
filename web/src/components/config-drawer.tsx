@@ -37,8 +37,10 @@ import {
   sideDrawerFooterClassName,
   sideDrawerFormClassName,
   sideDrawerHeaderClassName,
+  sideDrawerSwitchItemClassName,
 } from '@/components/drawer-layout'
 import { Button } from '@/components/ui/button'
+import { Label } from '@/components/ui/label'
 import {
   Sheet,
   SheetContent,
@@ -48,7 +50,9 @@ import {
   SheetTitle,
   SheetTrigger,
 } from '@/components/ui/sheet'
+import { Switch } from '@/components/ui/switch'
 import { useDirection } from '@/context/direction-provider'
+import { useFestiveTheme } from '@/context/festive-theme-provider'
 import { type Collapsible, useLayout } from '@/context/layout-provider'
 import { useThemeCustomization } from '@/context/theme-customization-provider'
 import { useTheme } from '@/context/theme-provider'
@@ -74,6 +78,7 @@ export function ConfigDrawer() {
   const { resetTheme } = useTheme()
   const { resetLayout } = useLayout()
   const { resetCustomization } = useThemeCustomization()
+  const { setEnabled: setFestiveEnabled } = useFestiveTheme()
 
   const handleReset = () => {
     setOpen(true)
@@ -81,6 +86,7 @@ export function ConfigDrawer() {
     resetTheme()
     resetLayout()
     resetCustomization()
+    setFestiveEnabled(true)
   }
 
   return (
@@ -108,6 +114,7 @@ export function ConfigDrawer() {
         <div className={sideDrawerFormClassName()}>
           <ThemeConfig />
           <PresetConfig />
+          <FestiveConfig />
           <FontConfig />
           <RadiusConfig />
           <ScaleConfig />
@@ -299,6 +306,32 @@ function PresetConfig() {
           </Item>
         ))}
       </Radio>
+    </div>
+  )
+}
+
+/** Shown only while the site has a holiday period to switch off. */
+function FestiveConfig() {
+  const { t } = useTranslation()
+  const festive = useFestiveTheme()
+  if (!festive.available) return null
+  return (
+    <div className={sideDrawerSwitchItemClassName()}>
+      <div className='space-y-0.5'>
+        <Label htmlFor='festive-decorations'>{t('Holiday decorations')}</Label>
+        <p
+          id='festive-decorations-description'
+          className='text-muted-foreground text-xs'
+        >
+          {t('Show holiday colors and decorations during festive periods.')}
+        </p>
+      </div>
+      <Switch
+        id='festive-decorations'
+        aria-describedby='festive-decorations-description'
+        checked={festive.enabled}
+        onCheckedChange={festive.setEnabled}
+      />
     </div>
   )
 }

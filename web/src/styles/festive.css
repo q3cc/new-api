@@ -1,0 +1,307 @@
+/*
+Copyright (C) 2023-2026 QuantumNous
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as
+published by the Free Software Foundation, either version 3 of the
+License, or (at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+GNU Affero General Public License for more details.
+
+You should have received a copy of the GNU Affero General Public License
+along with this program. If not, see <https://www.gnu.org/licenses/>.
+
+For commercial licensing, please contact support@quantumnous.com
+*/
+
+/*
+ * Holiday decorations. Loaded with the decorations themselves, so an ordinary
+ * day downloads none of this. The palettes live in theme-presets.css.
+ */
+
+/* ---------- Layer ---------- */
+.festive-layer,
+.festive-layer * {
+  pointer-events: none;
+}
+.festive-layer {
+  position: absolute;
+  inset: 0 0 auto;
+  height: 100svh;
+  overflow: hidden;
+  user-select: none;
+}
+/* The garland stops short of the logo in every header; New Year lanterns hang
+   lower than bulbs, so their string is drawn smaller. */
+.festive-layer[data-theme='new_year'] {
+  --festive-lantern-fit: 0.76;
+}
+/* Over the home wallpaper, under the navigation and its menu. It scrolls away
+   with the first screen, so the sections below stay calm to read. */
+.festive-layer[data-scene='home'] {
+  z-index: 30;
+  --festive-garland-scale: 0.58;
+}
+/* Behind the sign-in form. */
+.festive-layer[data-scene='auth'] {
+  position: fixed;
+  z-index: -1;
+  --festive-garland-scale: 1;
+}
+/* Working pages: a thin string of lights behind the header controls. */
+.festive-layer[data-scene='quiet'] {
+  z-index: 39;
+  height: 20px;
+  --festive-garland-scale: 0.42;
+}
+@media (max-width: 767px) {
+  .festive-layer[data-scene='home'],
+  .festive-layer[data-scene='auth'] {
+    --festive-garland-scale: 0.5;
+  }
+}
+
+/* ---------- String lights ---------- */
+.festive-garland {
+  --scale: calc(var(--festive-garland-scale) * var(--festive-lantern-fit, 1));
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: calc(100% / var(--scale));
+  height: 44px;
+  transform: scale(var(--scale));
+  transform-origin: 0 0;
+}
+.festive-garland > svg {
+  position: absolute;
+  inset: 0;
+}
+.festive-garland-glow {
+  opacity: 0.7;
+  animation: festive-twinkle 2.6s ease-in-out infinite alternate;
+}
+.festive-garland-glow + .festive-garland-glow {
+  animation-delay: -2.6s;
+}
+@keyframes festive-twinkle {
+  from {
+    opacity: 0.15;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+/* ---------- Falling snow, fireworks, paper ---------- */
+.festive-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  color: #fff;
+}
+/* White flakes would vanish on a light page. */
+html:not(.dark) .festive-layer[data-scene='auth'] .festive-canvas {
+  color: #8fb3cf;
+}
+
+/* ---------- Hanging ornaments ---------- */
+.festive-hanging {
+  --thread: 96px;
+  position: absolute;
+  top: 0;
+  display: none;
+  width: 34px;
+  padding-top: var(--thread);
+  transform-origin: 50% 0;
+  animation: festive-sway 5s ease-in-out infinite alternate;
+}
+.festive-hanging::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 50%;
+  width: 1px;
+  height: calc(var(--thread) + 4px);
+  background: #d8a53a;
+  opacity: 0.75;
+}
+@keyframes festive-sway {
+  from {
+    transform: rotate(-2.4deg);
+  }
+  to {
+    transform: rotate(2.4deg);
+  }
+}
+@media (min-width: 1024px) {
+  .festive-hanging-start,
+  .festive-hanging-end {
+    display: block;
+  }
+  .festive-hanging-start {
+    left: 9px;
+  }
+  .festive-hanging-end {
+    right: 9px;
+    animation-delay: -2.2s;
+  }
+  /* The sign-in logo owns the top left corner. */
+  .festive-layer[data-scene='auth'] .festive-hanging-start {
+    right: 128px;
+    left: auto;
+    --thread: 150px;
+  }
+  .festive-layer[data-scene='auth'] .festive-hanging-end {
+    right: 56px;
+    width: 44px;
+    --thread: 84px;
+  }
+}
+@media (min-width: 1536px) {
+  .festive-hanging-extra {
+    display: block;
+    right: 62px;
+    width: 28px;
+    --thread: 156px;
+    animation-delay: -3.4s;
+  }
+  .festive-layer[data-scene='auth'] .festive-hanging-extra {
+    right: 200px;
+    --thread: 60px;
+  }
+}
+
+/* ---------- Sign-in landscape ---------- */
+.festive-scenery {
+  position: absolute;
+  inset: auto 0 0;
+  width: 100%;
+  height: clamp(110px, 26svh, 240px);
+}
+[data-theme='christmas'] > .festive-scenery {
+  --far: oklch(0.955 0.014 225);
+  --mid: oklch(0.935 0.02 225);
+  --near: oklch(0.975 0.008 225);
+  --pine-far: oklch(0.8 0.045 165);
+  --pine-near: oklch(0.55 0.08 160);
+  --snow: oklch(0.995 0.003 225);
+  --cabin: oklch(0.56 0.07 45);
+  --roof: oklch(0.5 0.13 27);
+  --window: oklch(0.86 0.13 85);
+}
+.dark [data-theme='christmas'] > .festive-scenery {
+  --far: oklch(0.29 0.018 235);
+  --mid: oklch(0.33 0.022 235);
+  --near: oklch(0.38 0.024 235);
+  --pine-far: oklch(0.34 0.035 168);
+  --pine-near: oklch(0.4 0.06 162);
+  --snow: oklch(0.74 0.02 235);
+  --cabin: oklch(0.3 0.03 45);
+  --roof: oklch(0.36 0.09 27);
+  --window: oklch(0.84 0.14 80);
+}
+.festive-hill-far {
+  fill: var(--far);
+}
+.festive-hill-mid {
+  fill: var(--mid);
+}
+.festive-hill-near {
+  fill: var(--near);
+}
+.festive-pine-far {
+  fill: var(--pine-far);
+}
+.festive-pine-near {
+  fill: var(--pine-near);
+}
+.festive-trunk,
+.festive-cabin {
+  fill: var(--cabin);
+}
+.festive-roof {
+  fill: var(--roof);
+}
+.festive-snow-cap {
+  fill: var(--snow);
+}
+.festive-window {
+  fill: var(--window);
+}
+[data-theme='new_year'] > .festive-scenery {
+  --far: oklch(0.955 0.03 60);
+  --near: oklch(0.925 0.055 45);
+  --ripple: oklch(0.78 0.12 80 / 55%);
+}
+.dark [data-theme='new_year'] > .festive-scenery {
+  --far: oklch(0.28 0.045 27);
+  --near: oklch(0.33 0.085 27);
+  --ripple: oklch(0.72 0.12 80 / 38%);
+}
+.festive-ridge-far,
+.festive-ridge-near {
+  stroke: var(--ripple);
+  stroke-width: 1.6;
+}
+.festive-ridge-far {
+  fill: var(--far);
+}
+.festive-ridge-near {
+  fill: var(--near);
+}
+.festive-ripple {
+  fill: var(--near);
+  stroke: var(--ripple);
+  stroke-width: 1.4;
+}
+
+/* ---------- Home page wish ---------- */
+.festive-greeting {
+  display: inline-flex;
+  align-items: center;
+  justify-self: center;
+  gap: 8px;
+  padding: 7px 18px;
+  border-radius: 999px;
+  background: #b3261e;
+  color: #fff;
+  font-size: 15px;
+  font-weight: 500;
+  line-height: 1.4;
+}
+.festive-greeting > strong {
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Holiday colors for the home page accents; like the palettes, they apply only
+   when the user has not picked a preset. */
+[data-theme-preset='festive-christmas'] .cinematic-home {
+  --festive-aura: rgb(210 60 60 / 20%);
+  --festive-signal: #ff6b5e;
+}
+[data-theme-preset='festive-new-year'] .cinematic-home {
+  --festive-aura: rgb(240 160 50 / 24%);
+  --festive-signal: #ffcf5c;
+}
+[data-theme-preset^='festive-'] .home-hero::before {
+  background: radial-gradient(
+    42% 38% at 50% 36%,
+    var(--festive-aura),
+    transparent 70%
+  );
+}
+[data-theme-preset^='festive-'] .home-signal {
+  background: var(--festive-signal);
+  box-shadow: 0 0 14px var(--festive-signal);
+}
+
+/* ---------- Still mode ---------- */
+[data-still] .festive-garland-glow,
+[data-still] .festive-hanging {
+  animation: none;
+}

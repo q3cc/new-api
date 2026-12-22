@@ -28,6 +28,7 @@ import { NoticeSection } from '../maintenance/notice-section'
 import { SidebarModulesSection } from '../maintenance/sidebar-modules-section'
 import type { SiteSettings } from '../types'
 import { createSectionRegistry } from '../utils/section-registry'
+import { FestiveThemeSection } from './festive-theme-section'
 
 const SITE_SECTIONS = [
   {
@@ -91,6 +92,22 @@ const SITE_SECTIONS = [
         />
       )
     },
+  },
+  {
+    id: 'festive-theme',
+    titleKey: 'Holiday theme',
+    build: (settings: SiteSettings) => (
+      <FestiveThemeSection
+        defaultValues={{
+          'festive_theme_setting.enabled':
+            settings['festive_theme_setting.enabled'],
+          'festive_theme_setting.effects':
+            settings['festive_theme_setting.effects'],
+          'festive_theme_setting.periods':
+            settings['festive_theme_setting.periods'],
+        }}
+      />
+    ),
   },
 ] as const
 

@@ -951,4 +951,19 @@ export const STATIC_I18N_KEYS = [
   'Low',
   'Enter whole hours from 1 to 720',
   'Title must be at most 64 characters',
+  // Holiday theme labels, form checks and API errors
+  // (see @/features/system-settings/site/festive-theme-section).
+  'Holiday theme',
+  'Christmas',
+  'New Year',
+  'Preview Christmas',
+  'Preview New Year',
+  'Starts at',
+  'Ends at',
+  'Save holiday theme settings',
+  'Set both the start and end time',
+  'Set at least one holiday period',
+  'Holiday theme periods must not overlap',
+  'Each holiday theme period must end after it starts',
+  'Each holiday theme can have only one period',
 ] as const

@@ -429,8 +429,10 @@ For commercial licensing, please contact support@quantumnous.com
  *   - `simple-large`: keeps intentionally neutral, high-contrast surfaces.
  *   - `opencode`: ships its own warm neutral surface ladder. */
 [data-theme-preset]:not([data-theme-preset='default']):not(
-  [data-theme-preset='anthropic']
-):not([data-theme-preset='simple-large']):not([data-theme-preset='opencode']) {
+    [data-theme-preset='anthropic']
+  ):not([data-theme-preset='simple-large']):not(
+    [data-theme-preset='opencode']
+  ) {
   --card: color-mix(in oklch, var(--primary) 3%, var(--background));
   --popover: color-mix(in oklch, var(--primary) 5%, var(--background));
   --muted: color-mix(in oklch, var(--primary) 7%, var(--background));
@@ -447,10 +449,18 @@ For commercial licensing, please contact support@quantumnous.com
   --sidebar-accent: color-mix(in oklch, var(--primary) 14%, var(--background));
   --sidebar-accent-foreground: var(--foreground);
   --sidebar-border: color-mix(in oklch, var(--primary) 18%, var(--background));
+  --neutral: var(--muted-foreground);
+}
+/* Holiday palettes opt out: they come and go by themselves, so a red "success"
+ * would mislead users who never chose the colors. */
+[data-theme-preset]:not([data-theme-preset='default']):not(
+    [data-theme-preset='anthropic']
+  ):not([data-theme-preset='simple-large']):not(
+    [data-theme-preset='opencode']
+  ):not([data-theme-preset^='festive-']) {
   --success: var(--chart-2);
   --warning: var(--chart-4);
   --info: var(--chart-1);
-  --neutral: var(--muted-foreground);
 }
 .dark
   [data-theme-preset]:not([data-theme-preset='default']):not(
@@ -733,6 +743,78 @@ For commercial licensing, please contact support@quantumnous.com
 
   --skeleton-base: oklch(0.305 0.004 60);
   --skeleton-highlight: oklch(0.41 0.004 60);
+}
+
+/* ── Holiday palettes ─────────────────────────────────────────────────── */
+/*
+ * Applied in place of the default preset while a holiday period is active
+ * (see `resolveAppliedPreset`); users cannot pick them. The surface bridge
+ * tints cards and borders from the primary. In dark mode the primary is a
+ * light tone with dark text, so it reads both as a button and as a link.
+ */
+
+/* Christmas: pine green for actions, berry red and gold beside it. */
+[data-theme-preset='festive-christmas'] {
+  --primary: oklch(0.46 0.105 158);
+  --primary-foreground: oklch(1 0 0);
+  --secondary: oklch(0.955 0.024 155);
+  --secondary-foreground: oklch(0.38 0.09 158);
+  --ring: oklch(0.6 0.12 158);
+  --chart-1: oklch(0.56 0.19 25);
+  --chart-2: oklch(0.52 0.11 158);
+  --chart-3: oklch(0.76 0.14 82);
+  --chart-4: oklch(0.63 0.13 12);
+  --chart-5: oklch(0.6 0.1 175);
+  --sidebar-primary: oklch(0.5 0.18 25);
+  --sidebar-primary-foreground: oklch(1 0 0);
+  --sidebar-ring: oklch(0.6 0.15 25);
+}
+.dark [data-theme-preset='festive-christmas'] {
+  --primary: oklch(0.74 0.12 158);
+  --primary-foreground: oklch(0.2 0.03 160);
+  --secondary: oklch(0.335 0.03 158);
+  --secondary-foreground: oklch(0.9 0.05 155);
+  --ring: oklch(0.62 0.11 158);
+  --chart-1: oklch(0.7 0.17 25);
+  --chart-2: oklch(0.72 0.13 158);
+  --chart-3: oklch(0.82 0.13 85);
+  --chart-4: oklch(0.76 0.11 12);
+  --chart-5: oklch(0.77 0.09 175);
+  --sidebar-primary: oklch(0.68 0.17 25);
+  --sidebar-primary-foreground: oklch(0.16 0.02 25);
+  --sidebar-ring: oklch(0.68 0.17 25);
+}
+
+/* New Year: vermilion and gold. */
+[data-theme-preset='festive-new-year'] {
+  --primary: oklch(0.51 0.19 28);
+  --primary-foreground: oklch(1 0 0);
+  --secondary: oklch(0.955 0.04 88);
+  --secondary-foreground: oklch(0.43 0.09 68);
+  --ring: oklch(0.66 0.15 45);
+  --chart-1: oklch(0.57 0.2 28);
+  --chart-2: oklch(0.78 0.15 82);
+  --chart-3: oklch(0.65 0.16 48);
+  --chart-4: oklch(0.6 0.15 8);
+  --chart-5: oklch(0.58 0.09 65);
+  --sidebar-primary: oklch(0.51 0.19 28);
+  --sidebar-primary-foreground: oklch(1 0 0);
+  --sidebar-ring: oklch(0.66 0.15 45);
+}
+.dark [data-theme-preset='festive-new-year'] {
+  --primary: oklch(0.82 0.135 85);
+  --primary-foreground: oklch(0.24 0.05 40);
+  --secondary: oklch(0.34 0.045 30);
+  --secondary-foreground: oklch(0.89 0.08 85);
+  --ring: oklch(0.68 0.12 80);
+  --chart-1: oklch(0.82 0.135 85);
+  --chart-2: oklch(0.68 0.18 28);
+  --chart-3: oklch(0.75 0.14 55);
+  --chart-4: oklch(0.74 0.13 8);
+  --chart-5: oklch(0.72 0.08 70);
+  --sidebar-primary: oklch(0.82 0.135 85);
+  --sidebar-primary-foreground: oklch(0.24 0.05 40);
+  --sidebar-ring: oklch(0.68 0.12 80);
 }
 
 /* ── Font axis ────────────────────────────────────────────────────────────

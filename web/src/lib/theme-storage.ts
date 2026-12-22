@@ -23,6 +23,7 @@ export const THEME_STORAGE_KEYS = {
   radius: 'newapi:theme:v1:radius',
   scale: 'newapi:theme:v1:scale',
   contentLayout: 'newapi:theme:v1:content-layout',
+  festive: 'newapi:theme:v1:festive',
 } as const
 
 export function readThemePreference<T extends string>(
