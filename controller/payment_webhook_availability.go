@@ -92,13 +92,6 @@ func isWaffoPancakeWebhookEnabled() bool {
 	return isWaffoPancakeTopUpEnabled()
 }
 
-func isEpayTopUpEnabled() bool {
-	if !isPaymentComplianceConfirmed() {
-		return false
-	}
-	return epayHasEnabledMethods()
-}
-
 func isEpayWebhookEnabled() bool {
 	return true
 }

@@ -19,12 +19,12 @@ type TopUp struct {
 	Money              float64 `json:"money"`
 	TradeNo            string  `json:"trade_no" gorm:"unique;type:varchar(255);index"`
 	PaymentMethod      string  `json:"payment_method" gorm:"type:varchar(50)"`
-	EpayVersionId      int     `json:"-" gorm:"index"`
+	EpayVersionId      int     `json:"-" gorm:"index;index:idx_top_ups_epay_receipts,priority:1"`
 	LegacyEpayCallback bool    `json:"-"`
 	EpayMoney          string  `json:"-" gorm:"size:32"`
 	PaymentProvider    string  `json:"payment_provider" gorm:"type:varchar(50);default:''"`
 	CreateTime         int64   `json:"create_time"`
-	CompleteTime       int64   `json:"complete_time"`
+	CompleteTime       int64   `json:"complete_time" gorm:"index:idx_top_ups_epay_receipts,priority:2"`
 	Status             string  `json:"status"`
 }
 

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
@@ -124,6 +125,8 @@ func TestEpayDatabaseMatrix(t *testing.T) {
 			for range 2 {
 				require.NoError(t, migrateDB())
 			}
+			require.True(t, db.Migrator().HasIndex(&TopUp{}, "idx_top_ups_epay_receipts"))
+			require.True(t, db.Migrator().HasIndex(&TopUp{}, "TradeNo"))
 			legacy := GetTopUpByTradeNo("legacy-pending")
 			require.NotNil(t, legacy)
 			assert.True(t, legacy.LegacyEpayCallback)
@@ -314,11 +317,98 @@ func TestEpayDatabaseMatrix(t *testing.T) {
 			assertEpaySearchAndHistoryContracts(t, db)
 			assertAdminOrderContracts(t, db)
 
+			t.Run("daily receipts include settled subscriptions and earlier service versions", func(t *testing.T) {
+				config.Endpoints[0].Enabled = true
+				config.Endpoints[1].Key = nil
+				for _, invalid := range []float64{-1, 0.001, 1_000_000_000_000} {
+					config.Endpoints[0].DailyLimit = invalid
+					require.Error(t, SaveEpayConfig(config))
+				}
+				// The two completed orders above were for 10.00 and 9.99.
+				config.Endpoints[0].DailyLimit = 19.99
+				require.NoError(t, SaveEpayConfig(config))
+				active, err := ResolveEpayPaymentMethod("alipay")
+				require.NoError(t, err)
+				assert.Equal(t, rotated.Id, active.Id)
+				saved, err := GetEpayConfig()
+				require.NoError(t, err)
+				require.NotEmpty(t, saved.Endpoints)
+				assert.Equal(t, 19.99, saved.Endpoints[0].DailyLimit)
+				assert.Equal(t, 19.99, saved.TodayCollected["a"])
+				assert.Contains(t, saved.TodayCollected, "b")
+				assert.Zero(t, saved.TodayCollected["b"])
+
+				// A legacy payment lacks epay_money. Its completion date controls
+				// the limit even if the order was created on the previous day.
+				now := time.Now()
+				midnight := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
+				require.NoError(t, db.Create(&TopUp{
+					TradeNo: "epay-legacy-cent", PaymentProvider: PaymentProviderEpay, EpayVersionId: rotated.Id,
+					Money: 0.01, Status: common.TopUpStatusSuccess, CreateTime: midnight.Unix() - 1, CompleteTime: midnight.Unix(),
+				}).Error)
+				_, err = ResolveEpayPaymentMethod("alipay")
+				require.ErrorIs(t, err, ErrEpayDailyLimitExceeded)
+				_, err = ResolveEpayPaymentMethod("wxpay")
+				require.NoError(t, err)
+				available, err := AvailablePaymentMethods()
+				require.NoError(t, err)
+				require.True(t, available.EpayEnabled)
+				require.Len(t, available.Methods, 1)
+				assert.Equal(t, "wxpay", available.Methods[0]["type"])
+
+				// Over-limit and unlimited services remain visible to the admin.
+				require.NoError(t, db.Create(&[]TopUp{
+					{TradeNo: "other-service", PaymentProvider: PaymentProviderEpay, EpayVersionId: b.Id, Money: 12.345, EpayMoney: "12.35", Status: common.TopUpStatusSuccess, CompleteTime: now.Unix()},
+					{TradeNo: "previous-day", PaymentProvider: PaymentProviderEpay, EpayVersionId: b.Id, Money: 40, Status: common.TopUpStatusSuccess, CompleteTime: midnight.Unix() - 1},
+					{TradeNo: "unpaid", PaymentProvider: PaymentProviderEpay, EpayVersionId: b.Id, Money: 50, Status: common.TopUpStatusFailed, CompleteTime: now.Unix()},
+				}).Error)
+				saved, err = GetEpayConfig()
+				require.NoError(t, err)
+				assert.Equal(t, 20.0, saved.TodayCollected["a"])
+				assert.Equal(t, 12.35, saved.TodayCollected["b"])
+
+				tomorrow, err := epayCheckoutEndpoints(db, []string{"a"}, midnight.AddDate(0, 0, 1))
+				require.NoError(t, err)
+				require.NotNil(t, tomorrow["a"])
+				assert.False(t, tomorrow["a"].OverLimit)
+				config.Endpoints[0].DailyLimit = 0
+				require.NoError(t, SaveEpayConfig(config))
+				_, err = ResolveEpayPaymentMethod("alipay")
+				require.NoError(t, err)
+			})
+
+			t.Run("existing payment services start unlimited and keep their saved limit on restart", func(t *testing.T) {
+				resetEpayMatrixDatabase(t, db)
+				type previousEndpoint struct {
+					Id        string `gorm:"primaryKey;size:64"`
+					Name      string `gorm:"size:128"`
+					Enabled   bool
+					VersionId int
+				}
+				previous := previousEndpoint{Id: "existing", Name: "Existing", Enabled: true, VersionId: 1}
+				require.NoError(t, db.Table("epay_endpoints").AutoMigrate(&previousEndpoint{}))
+				require.NoError(t, db.Table("epay_endpoints").Create(&previous).Error)
+				require.NoError(t, db.AutoMigrate(&EpayEndpoint{}))
+				var endpoint EpayEndpoint
+				require.NoError(t, db.First(&endpoint, "id = ?", previous.Id).Error)
+				assert.Zero(t, endpoint.DailyLimitCents)
+				assert.True(t, endpoint.Enabled)
+				assert.Equal(t, previous.VersionId, endpoint.VersionId)
+				require.NoError(t, db.Model(&endpoint).Update("daily_limit_cents", 50_000).Error)
+				recorder := &migrationSQLRecorder{}
+				require.NoError(t, db.Session(&gorm.Session{Logger: recorder}).AutoMigrate(&EpayEndpoint{}))
+				assert.Empty(t, recorder.schemaMutations())
+				require.NoError(t, db.First(&endpoint, "id = ?", previous.Id).Error)
+				assert.EqualValues(t, 50_000, endpoint.DailyLimitCents)
+				assert.Error(t, db.Create(&EpayEndpoint{Id: previous.Id}).Error)
+			})
+
 			// Fresh installation is also stable across consecutive starts.
 			resetEpayMatrixDatabase(t, db)
 			for range 2 {
 				require.NoError(t, migrateDB())
 			}
+			require.True(t, db.Migrator().HasIndex(&TopUp{}, "idx_top_ups_epay_receipts"))
 			fresh, err := GetEpayConfig()
 			require.NoError(t, err)
 			assert.Empty(t, fresh.Endpoints)

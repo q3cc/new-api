@@ -25,6 +25,7 @@ export type EpayEndpoint = {
   address: string
   merchant_id: string
   enabled: boolean
+  daily_limit?: number
   has_key: boolean
   key?: string
   /** Ask the gateway for a payment code instead of a hosted checkout page. */
@@ -36,12 +37,18 @@ export type EpayConfig = {
   pay_methods: Record<string, string>[]
 }
 
-export async function getEpayConfig(): Promise<EpayConfig> {
-  const response = await api.get('/api/option/epay')
-  return requireServerSuccess(response.data).data as EpayConfig
+type EpayConfigSnapshot = EpayConfig & {
+  today_collected: Record<string, number>
 }
 
-export async function saveEpayConfig(config: EpayConfig): Promise<EpayConfig> {
+export async function getEpayConfig(): Promise<EpayConfigSnapshot> {
+  const response = await api.get('/api/option/epay')
+  return requireServerSuccess(response.data).data as EpayConfigSnapshot
+}
+
+export async function saveEpayConfig(
+  config: EpayConfig
+): Promise<EpayConfigSnapshot> {
   const response = await api.put('/api/option/epay', config)
-  return requireServerSuccess(response.data).data as EpayConfig
+  return requireServerSuccess(response.data).data as EpayConfigSnapshot
 }

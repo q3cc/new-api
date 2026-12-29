@@ -35,17 +35,24 @@ it('subscription payment submits the selected Alipay service rather than its sha
       data: {},
     },
   })
+  vi.spyOn(window, 'open').mockReturnValue({
+    closed: false,
+    close: vi.fn(),
+  } as unknown as Window)
   vi.spyOn(HTMLFormElement.prototype, 'submit').mockImplementation(() => {})
-  render(
-    <QueryClientProvider client={new QueryClient()}>
+  const client = new QueryClient()
+  const services = [
+    { id: 'epay_a', name: 'Alipay A', type: 'alipay' },
+    { id: 'epay_b', name: 'Alipay B', type: 'alipay' },
+    { id: 'epay_c', name: 'Alipay C', type: 'alipay' },
+  ]
+  const dialog = (methods: typeof services) => (
+    <QueryClientProvider client={client}>
       <SubscriptionPurchaseDialog
         open
         onOpenChange={vi.fn()}
         enableOnlineTopUp
-        epayMethods={[
-          { id: 'epay_a', name: 'Alipay A', type: 'alipay' },
-          { id: 'epay_b', name: 'Alipay B', type: 'alipay' },
-        ]}
+        epayMethods={methods}
         plan={{
           plan: {
             id: 7,
@@ -66,9 +73,17 @@ it('subscription payment submits the selected Alipay service rather than its sha
       />
     </QueryClientProvider>
   )
+  const { rerender } = render(dialog(services))
   const user = userEvent.setup()
   await user.click(screen.getByRole('combobox'))
   await user.click(await screen.findByRole('option', { name: 'Alipay B' }))
+  // A disappearing service must not redirect a selection to another one.
+  rerender(dialog([services[0], services[2]]))
+  expect(screen.getByRole('button', { name: /^Pay$/ })).toBeDisabled()
+  rerender(dialog(services))
+  await user.click(screen.getByRole('combobox'))
+  await user.click(await screen.findByRole('option', { name: 'Alipay B' }))
+  rerender(dialog([services[0], services[1]]))
   await user.click(screen.getByRole('button', { name: /^Pay$/ }))
   await waitFor(() =>
     expect(post).toHaveBeenCalledWith('/api/subscription/epay/pay', {

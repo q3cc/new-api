@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -59,6 +60,10 @@ func SubscriptionRequestEpay(c *gin.Context) {
 
 	version, paymentType, err := model.ResolveEpayPaymentSelection(req.PaymentMethod)
 	if err != nil {
+		if errors.Is(err, model.ErrEpayDailyLimitExceeded) {
+			common.ApiError(c, err)
+			return
+		}
 		common.ApiErrorMsg(c, "支付服务不可用")
 		return
 	}

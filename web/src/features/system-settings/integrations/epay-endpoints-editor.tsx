@@ -28,6 +28,7 @@ import { Button } from '@/components/ui/button'
 import {
   Form,
   FormControl,
+  FormDescription,
   FormField,
   FormItem,
   FormLabel,
@@ -35,11 +36,14 @@ import {
 } from '@/components/ui/form'
 import { Input } from '@/components/ui/input'
 import { Switch } from '@/components/ui/switch'
+import { toIntlLocale } from '@/i18n/languages'
+import { formatLocalCurrencyAmount } from '@/lib/currency'
 
 import type { EpayEndpoint } from './epay-api'
 
 type Props = {
   endpoints: EpayEndpoint[]
+  todayCollected?: Record<string, number>
   onChange: (endpoints: EpayEndpoint[]) => void
   disabled?: boolean
 }
@@ -67,6 +71,12 @@ const endpointSchema = z.object({
     }, 'Enter a valid payment service URL'),
   merchant_id: z.string().trim().min(1).max(128),
   key: z.string().trim().max(4096),
+  daily_limit: z
+    .string()
+    .regex(
+      /^\d{1,12}(?:\.\d{1,2})?$/,
+      'Enter an amount from 0 to 999999999999.99 with up to two decimal places'
+    ),
   enabled: z.boolean(),
   mapi: z.boolean(),
 })
@@ -74,7 +84,14 @@ type EndpointValues = z.infer<typeof endpointSchema>
 const formId = 'epay-endpoint-form'
 
 export function EpayEndpointsEditor(props: Props) {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
+  const amountFormat = {
+    locale: toIntlLocale(i18n.resolvedLanguage || i18n.language),
+    digitsLarge: 2,
+    digitsSmall: 2,
+    abbreviate: false,
+    showSymbol: false,
+  }
   const [editing, setEditing] = useState<EpayEndpoint | null>(null)
   const [open, setOpen] = useState(false)
   const form = useForm<EndpointValues>({
@@ -84,6 +101,7 @@ export function EpayEndpointsEditor(props: Props) {
       address: '',
       merchant_id: '',
       key: '',
+      daily_limit: '0',
       enabled: true,
       mapi: false,
     },
@@ -94,6 +112,7 @@ export function EpayEndpointsEditor(props: Props) {
       address: editing?.address ?? '',
       merchant_id: editing?.merchant_id ?? '',
       key: editing?.key ?? '',
+      daily_limit: String(editing?.daily_limit ?? 0),
       enabled: editing?.enabled ?? true,
       mapi: editing?.mapi ?? false,
     })
@@ -109,6 +128,7 @@ export function EpayEndpointsEditor(props: Props) {
       name: values.name,
       address: values.address,
       merchant_id: values.merchant_id,
+      daily_limit: Number(values.daily_limit),
       enabled: values.enabled,
       has_key: editing?.has_key ?? false,
       mapi: values.mapi,
@@ -146,6 +166,27 @@ export function EpayEndpointsEditor(props: Props) {
         emptyContent={t('No payment services configured')}
         columns={[
           { id: 'name', header: t('Name'), cell: (endpoint) => endpoint.name },
+          {
+            id: 'today_collected',
+            header: t('Collected today'),
+            className: 'text-right',
+            cellClassName: 'text-right',
+            cell: (endpoint) =>
+              formatLocalCurrencyAmount(
+                props.todayCollected?.[endpoint.id] ?? 0,
+                amountFormat
+              ),
+          },
+          {
+            id: 'daily_limit',
+            header: t('Daily collection limit'),
+            className: 'text-right',
+            cellClassName: 'text-right',
+            cell: (endpoint) =>
+              endpoint.daily_limit
+                ? formatLocalCurrencyAmount(endpoint.daily_limit, amountFormat)
+                : t('Unlimited'),
+          },
           {
             id: 'address',
             header: t('Epay endpoint'),
@@ -217,6 +258,7 @@ export function EpayEndpointsEditor(props: Props) {
         <Form {...form}>
           <form
             id={formId}
+            noValidate
             className='space-y-4'
             onSubmit={(event) => {
               event.stopPropagation()
@@ -278,6 +320,24 @@ export function EpayEndpointsEditor(props: Props) {
                       {...field}
                     />
                   </FormControl>
+                  <FormMessage />
+                </FormItem>
+              )}
+            />
+            <FormField
+              control={form.control}
+              name='daily_limit'
+              render={({ field }) => (
+                <FormItem>
+                  <FormLabel>{t('Daily collection limit')}</FormLabel>
+                  <FormControl>
+                    <Input type='number' min={0} step='0.01' {...field} />
+                  </FormControl>
+                  <FormDescription>
+                    {t(
+                      'Set to 0 for no limit. All payment methods for this service are hidden once successful top-ups and subscriptions exceed the daily limit. Resets at midnight (server time).'
+                    )}
+                  </FormDescription>
                   <FormMessage />
                 </FormItem>
               )}

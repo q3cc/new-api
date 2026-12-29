@@ -79,14 +79,17 @@ export function SubscriptionPurchaseDialog(props: Props) {
   const [selectedEpayMethod, setSelectedEpayMethod] = useState('')
 
   useEffect(() => {
-    if (props.open && props.epayMethods && props.epayMethods.length > 0) {
-      setSelectedEpayMethod(
-        props.epayMethods[0].id || props.epayMethods[0].type
-      )
-    } else if (!props.open) {
+    if (!props.open) {
       setSelectedEpayMethod('')
       setQrPayment(null)
+      return
     }
+    const methods = props.epayMethods ?? []
+    setSelectedEpayMethod((current) => {
+      if (!current) return methods[0]?.id || methods[0]?.type || ''
+      // Never switch a pending choice to a different provider on refresh.
+      return methods.some((m) => (m.id || m.type) === current) ? current : ''
+    })
   }, [props.open, props.epayMethods])
 
   const plan = props.plan?.plan
@@ -190,15 +193,15 @@ export function SubscriptionPurchaseDialog(props: Props) {
   }
 
   const handlePayEpay = async () => {
-    if (!selectedEpayMethod) {
-      toast.error(t('Please select a payment method'))
-      return
-    }
     const method = props.epayMethods?.find(
       (m) => (m.id || m.type) === selectedEpayMethod
     )
+    if (!method) {
+      toast.error(t('Please select a payment method'))
+      return
+    }
     const paymentWindow =
-      method?.mapi === true || method?.mapi === 'true'
+      method.mapi === true || method.mapi === 'true'
         ? null
         : openPaymentWindow()
     setPaying(true)
@@ -214,9 +217,7 @@ export function SubscriptionPurchaseDialog(props: Props) {
         (payment.qrcode || payment.pay_url || payment.url_scheme)
       ) {
         paymentWindow?.closeIfUnused()
-        setQrMethod(
-          method ? { ...method, name: method.name || method.type } : undefined
-        )
+        setQrMethod({ ...method, name: method.name || method.type })
         setQrPayment({
           trade_no: payment.trade_no,
           qrcode: payment.qrcode,

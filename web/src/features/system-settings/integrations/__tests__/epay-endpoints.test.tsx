@@ -16,10 +16,14 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { render, screen, waitFor } from '@testing-library/react'
+import { act, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
+import { createInstance } from 'i18next'
 import { useState } from 'react'
+import { I18nextProvider } from 'react-i18next'
 import { expect, it, vi } from 'vitest'
+
+import { INTERFACE_LANGUAGE_OPTIONS } from '@/i18n/languages'
 
 import type { EpayEndpoint } from '../epay-api'
 import { EpayEndpointsEditor } from '../epay-endpoints-editor'
@@ -34,6 +38,7 @@ const service: EpayEndpoint = {
   has_key: true,
   enabled: true,
   mapi: false,
+  daily_limit: 500,
 }
 
 it('editing a service without a new secret preserves its key and does not submit the settings form', async () => {
@@ -56,6 +61,87 @@ it('editing a service without a new secret preserves its key and does not submit
     ])
   )
   expect(submitted).not.toHaveBeenCalled()
+})
+
+it('shows receipts beside each limit and refreshes totals while keeping draft limits', () => {
+  const endpoints = [
+    { ...service, id: 'b', name: 'Payment B', daily_limit: 0 },
+    service,
+  ]
+  const { rerender } = render(
+    <EpayEndpointsEditor
+      endpoints={endpoints}
+      todayCollected={{ a: 500, b: 0 }}
+      onChange={vi.fn()}
+    />
+  )
+  expect(
+    screen.getByRole('columnheader', { name: 'Collected today' })
+  ).toBeVisible()
+  expect(
+    screen.getByRole('columnheader', { name: 'Daily collection limit' })
+  ).toBeVisible()
+  const rowB = within(screen.getByRole('row', { name: /Payment B/ }))
+  expect(rowB.getByRole('cell', { name: '0' })).toBeVisible()
+  expect(rowB.getByRole('cell', { name: 'Unlimited' })).toBeVisible()
+  rerender(
+    <EpayEndpointsEditor
+      endpoints={endpoints}
+      todayCollected={{ a: 510.25, b: 80 }}
+      onChange={vi.fn()}
+    />
+  )
+  const rowA = within(screen.getByRole('row', { name: /Payment A/ }))
+  expect(rowA.getByRole('cell', { name: '510.25' })).toBeVisible()
+  expect(rowA.getByRole('cell', { name: '500' })).toBeVisible()
+  expect(rowB.getByRole('cell', { name: '80' })).toBeVisible()
+})
+
+it('shows the same daily amount in each interface language and falls back for unknown locales', async () => {
+  const i18n = createInstance()
+  await i18n.init({ lng: 'en', resources: {}, fallbackLng: false })
+  render(
+    <I18nextProvider i18n={i18n}>
+      <EpayEndpointsEditor
+        endpoints={[{ ...service, daily_limit: 500.01 }]}
+        todayCollected={{ a: 123.45 }}
+        onChange={vi.fn()}
+      />
+    </I18nextProvider>
+  )
+  for (const { code } of INTERFACE_LANGUAGE_OPTIONS) {
+    await act(() => i18n.changeLanguage(code))
+    const amount = ['fr', 'ru', 'vi'].includes(code) ? '500,01' : '500.01'
+    expect(screen.getByRole('cell', { name: amount })).toBeVisible()
+    const collected = ['fr', 'ru', 'vi'].includes(code) ? '123,45' : '123.45'
+    expect(screen.getByRole('cell', { name: collected })).toBeVisible()
+  }
+  await act(() => i18n.changeLanguage('not a language'))
+  expect(screen.getByRole('cell', { name: /500[.,]01/ })).toBeVisible()
+})
+
+it('editing the daily limit rejects invalid amounts and saves cents', async () => {
+  const changed = vi.fn()
+  render(<EpayEndpointsEditor endpoints={[service]} onChange={changed} />)
+  expect(screen.getByRole('cell', { name: '500' })).toBeVisible()
+  await userEvent.click(screen.getByRole('button', { name: 'Edit' }))
+  const limit = screen.getByRole('spinbutton', {
+    name: 'Daily collection limit',
+  })
+  expect(limit).toHaveValue(500)
+  for (const invalid of ['-1', '0.001', '1000000000000']) {
+    await userEvent.clear(limit)
+    await userEvent.type(limit, invalid)
+    await userEvent.click(screen.getByRole('button', { name: 'Apply' }))
+    await waitFor(() => expect(limit).toHaveAttribute('aria-invalid', 'true'))
+    expect(changed).not.toHaveBeenCalled()
+  }
+  await userEvent.clear(limit)
+  await userEvent.type(limit, '500.01')
+  await userEvent.click(screen.getByRole('button', { name: 'Apply' }))
+  await waitFor(() =>
+    expect(changed).toHaveBeenCalledWith([{ ...service, daily_limit: 500.01 }])
+  )
 })
 
 it('a new service needs a secret before it can be added', async () => {
@@ -87,6 +173,7 @@ it('a new service needs a secret before it can be added', async () => {
       expect.objectContaining({
         name: 'New service',
         key: 'new-secret',
+        daily_limit: 0,
         enabled: true,
       }),
     ])

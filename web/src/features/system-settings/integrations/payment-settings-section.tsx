@@ -422,9 +422,12 @@ export function PaymentSettingsSection({
     })
   }, [defaultsSignature, form])
 
+  const [epayTabActive, setEpayTabActive] = React.useState(false)
   const epayQuery = useQuery({
     queryKey: ['epay-config'],
     queryFn: getEpayConfig,
+    refetchOnWindowFocus: epayTabActive && !isSubmitting,
+    refetchInterval: epayTabActive && !isSubmitting ? 30_000 : false,
   })
   const [epayDraft, setEpayDraft] = React.useState<EpayEndpoint[] | null>(null)
   const epayEndpoints = epayDraft ?? epayQuery.data?.endpoints ?? []
@@ -741,6 +744,8 @@ export function PaymentSettingsSection({
         handleServerError(error, t('Failed to save payment services'))
         return
       }
+      // An earlier receipts refresh must not replace the just-saved settings.
+      await queryClient.cancelQueries({ queryKey: ['epay-config'] })
       queryClient.setQueryData(['epay-config'], saved)
       setEpayDraft(null)
       queryClient.invalidateQueries({ queryKey: ['system-options'] })
@@ -912,7 +917,16 @@ export function PaymentSettingsSection({
             isSaving={updateOption.isPending || isSubmitting}
             saveLabel='Save all settings'
           />
-          <Tabs defaultValue='general' className='min-w-0'>
+          <Tabs
+            defaultValue='general'
+            className='min-w-0'
+            onValueChange={(value) => {
+              setEpayTabActive(value === 'epay')
+              if (value === 'epay' && epayQuery.isStale && !isSubmitting) {
+                void epayQuery.refetch()
+              }
+            }}
+          >
             <div className='overflow-x-auto pb-1'>
               <TabsList className='grid min-w-[44rem] grid-cols-6'>
                 <TabsTrigger value='general'>{t('General')}</TabsTrigger>
@@ -1170,7 +1184,9 @@ export function PaymentSettingsSection({
                     render={({ field }) => (
                       <SettingsSwitchItem className='md:col-span-2'>
                         <SettingsSwitchContent>
-                          <FormLabel>{t('iOS payment cloud control')}</FormLabel>
+                          <FormLabel>
+                            {t('iOS payment cloud control')}
+                          </FormLabel>
                           <FormDescription>
                             {t(
                               'When disabled, payment and top-up entries stay hidden on iOS. When enabled, iOS shows payment only after the user logs in.'
@@ -1238,6 +1254,7 @@ export function PaymentSettingsSection({
 
                 <EpayEndpointsEditor
                   endpoints={epayEndpoints}
+                  todayCollected={epayQuery.data?.today_collected}
                   onChange={setEpayDraft}
                   disabled={
                     epayQuery.isPending || epayQuery.isError || isSubmitting

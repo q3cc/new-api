@@ -4,12 +4,14 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"math"
 	"net/url"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 	"unicode"
 
 	"github.com/QuantumNous/new-api/common"
@@ -21,6 +23,8 @@ import (
 )
 
 const epayConfigLockKey = "EpayEndpointsMigrated"
+
+var ErrEpayDailyLimitExceeded = common.NewMessage("This payment service has exceeded its daily limit. Please choose another payment method.")
 
 var epayConfigMutex sync.Mutex
 var epayEndpointIDPattern = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
@@ -48,10 +52,11 @@ func rejectEpayOptionAlias(key string) error {
 }
 
 type EpayEndpoint struct {
-	Id        string `json:"id" gorm:"primaryKey;size:64"`
-	Name      string `json:"name" gorm:"size:128"`
-	Enabled   bool   `json:"enabled"`
-	VersionId int    `json:"-"`
+	Id              string `json:"id" gorm:"primaryKey;size:64"`
+	Name            string `json:"name" gorm:"size:128"`
+	Enabled         bool   `json:"enabled"`
+	VersionId       int    `json:"-"`
+	DailyLimitCents int64  `json:"-" gorm:"not null;default:0"`
 }
 
 type EpayEndpointVersion struct {
@@ -74,11 +79,14 @@ type EpayEndpointConfig struct {
 	Key        *string `json:"key,omitempty"`
 	HasKey     bool    `json:"has_key"`
 	Mapi       bool    `json:"mapi"`
+	DailyLimit float64 `json:"daily_limit"`
 }
 
 type EpayConfig struct {
 	Endpoints  []EpayEndpointConfig `json:"endpoints"`
 	PayMethods []map[string]string  `json:"pay_methods"`
+	// Read-only totals by service ID, independent of editable settings.
+	TodayCollected map[string]float64 `json:"today_collected"`
 }
 
 func IsEpayPaymentMethod(method string) bool {
@@ -153,29 +161,57 @@ func MigrateEpayEndpoints() error {
 	})
 }
 
+func epayPaymentMethods(tx *gorm.DB) ([]map[string]string, error) {
+	var option Option
+	if err := tx.Where(commonKeyCol+" = ?", "PayMethods").First(&option).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return []map[string]string{}, nil
+		}
+		return nil, err
+	}
+	var methods []map[string]string
+	if err := common.UnmarshalJsonStr(option.Value, &methods); err != nil {
+		return nil, err
+	}
+	return methods, nil
+}
+
 func GetEpayConfig() (config EpayConfig, err error) {
 	config.Endpoints = []EpayEndpointConfig{}
-	config.PayMethods = []map[string]string{}
 	err = DB.Transaction(func(tx *gorm.DB) error {
-		var endpoints []EpayEndpoint
-		if err := tx.Order("id ASC").Find(&endpoints).Error; err != nil {
+		// Load the current service settings together without fetching payment keys.
+		var endpoints []struct {
+			EpayEndpointConfig
+			VersionId       int
+			DailyLimitCents int64
+		}
+		if err := tx.Model(&EpayEndpoint{}).
+			Select("epay_endpoints.id, epay_endpoints.name, epay_endpoints.enabled, epay_endpoints.daily_limit_cents, " +
+				"v.id AS version_id, v.address, v.merchant_id, v.mapi, v.secret_key <> '' AS has_key").
+			Joins("LEFT JOIN epay_endpoint_versions v ON v.id = epay_endpoints.version_id").
+			Order("epay_endpoints.id ASC").Scan(&endpoints).Error; err != nil {
 			return err
 		}
+		ids := make([]string, 0, len(endpoints))
 		for _, endpoint := range endpoints {
-			var version EpayEndpointVersion
-			if err := tx.First(&version, endpoint.VersionId).Error; err != nil {
-				return err
+			if endpoint.VersionId == 0 {
+				return gorm.ErrRecordNotFound
 			}
-			config.Endpoints = append(config.Endpoints, EpayEndpointConfig{Id: endpoint.Id, Name: endpoint.Name, Enabled: endpoint.Enabled, Address: version.Address, MerchantId: version.MerchantId, HasKey: version.SecretKey != "", Mapi: version.Mapi})
+			ids = append(ids, endpoint.Id)
+			endpoint.DailyLimit = float64(endpoint.DailyLimitCents) / 100
+			config.Endpoints = append(config.Endpoints, endpoint.EpayEndpointConfig)
 		}
-		var option Option
-		if err := tx.Where(commonKeyCol+" = ?", "PayMethods").First(&option).Error; err != nil {
-			if errors.Is(err, gorm.ErrRecordNotFound) {
-				return nil
-			}
+		totals, err := epayDailyReceipts(tx, ids, time.Now())
+		if err != nil {
 			return err
 		}
-		return common.UnmarshalJsonStr(option.Value, &config.PayMethods)
+		config.TodayCollected = make(map[string]float64, len(ids))
+		for _, id := range ids {
+			config.TodayCollected[id] = totals[id].Shift(-2).InexactFloat64()
+		}
+		methods, err := epayPaymentMethods(tx)
+		config.PayMethods = methods
+		return err
 	})
 	return
 }
@@ -226,6 +262,9 @@ func SaveEpayConfig(config EpayConfig) error {
 				return errors.New("支付服务标识无效或重复")
 			}
 			seen[input.Id] = true
+			if math.IsNaN(input.DailyLimit) || input.DailyLimit < 0 || input.DailyLimit > 999_999_999_999.99 || !decimal.NewFromFloat(input.DailyLimit).Shift(2).IsInteger() {
+				return common.NewMessage("Enter an amount from 0 to 999999999999.99 with up to two decimal places")
+			}
 			name := strings.TrimSpace(input.Name)
 			address := strings.TrimRight(strings.TrimSpace(input.Address), "/")
 			merchant := strings.TrimSpace(input.MerchantId)
@@ -267,7 +306,10 @@ func SaveEpayConfig(config EpayConfig) error {
 					return err
 				}
 			}
-			endpoint = EpayEndpoint{Id: input.Id, Name: name, Enabled: input.Enabled, VersionId: version.Id}
+			endpoint = EpayEndpoint{
+				Id: input.Id, Name: name, Enabled: input.Enabled, VersionId: version.Id,
+				DailyLimitCents: decimal.NewFromFloat(input.DailyLimit).Shift(2).IntPart(),
+			}
 			if err := tx.Save(&endpoint).Error; err != nil {
 				return err
 			}
@@ -330,6 +372,133 @@ func EpayPaymentMethodKey(method map[string]string) string {
 	return fmt.Sprintf("epay_%x", identity)
 }
 
+type epayCheckoutEndpoint struct {
+	Id              string
+	VersionId       int
+	Mapi            bool
+	DailyLimitCents int64
+	OverLimit       bool `gorm:"-"`
+}
+
+// Both the public list and order creation check the same services. Only new
+// orders are gated. Callbacks always use the version stored with the order.
+func epayCheckoutEndpoints(tx *gorm.DB, ids []string, now time.Time) (map[string]*epayCheckoutEndpoint, error) {
+	byID := make(map[string]*epayCheckoutEndpoint)
+	if len(ids) == 0 {
+		return byID, nil
+	}
+	var endpoints []epayCheckoutEndpoint
+	if err := tx.Model(&EpayEndpoint{}).
+		Select("epay_endpoints.id, epay_endpoints.version_id, epay_endpoints.daily_limit_cents, v.mapi").
+		Joins("JOIN epay_endpoint_versions v ON v.id = epay_endpoints.version_id AND v.endpoint_id = epay_endpoints.id").
+		Where("epay_endpoints.enabled = ? AND epay_endpoints.id IN ?", true, ids).
+		Scan(&endpoints).Error; err != nil {
+		return nil, err
+	}
+	var limited []string
+	for i := range endpoints {
+		endpoint := &endpoints[i]
+		byID[endpoint.Id] = endpoint
+		if endpoint.DailyLimitCents > 0 {
+			limited = append(limited, endpoint.Id)
+		}
+	}
+	totals, err := epayDailyReceipts(tx, limited, now)
+	if err != nil {
+		return nil, err
+	}
+	for id, cents := range totals {
+		endpoint := byID[id]
+		if endpoint == nil {
+			return nil, ErrPaymentMethodMismatch
+		}
+		endpoint.OverLimit = cents.GreaterThan(decimal.NewFromInt(endpoint.DailyLimitCents))
+	}
+	return byID, nil
+}
+
+// epayDailyReceipts returns the settled amount in cents for each requested service.
+func epayDailyReceipts(tx *gorm.DB, ids []string, now time.Time) (map[string]decimal.Decimal, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	// Successful subscriptions already have a top-up mirror. Count it once,
+	// across all credential versions, using the gateway amount in whole cents.
+	// Older orders predate epay_money and only have money.
+	start := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
+	var totals []struct {
+		EndpointId string
+		Cents      decimal.Decimal
+	}
+	if err := tx.Model(&TopUp{}).
+		Select("v.endpoint_id, SUM(ROUND(COALESCE(CAST(NULLIF(top_ups.epay_money, '') AS DECIMAL(32,2)), top_ups.money) * 100)) AS cents").
+		Joins("JOIN epay_endpoint_versions v ON v.id = top_ups.epay_version_id").
+		Where("v.endpoint_id IN ? AND top_ups.payment_provider = ? AND top_ups.status = ?", ids, PaymentProviderEpay, common.TopUpStatusSuccess).
+		Where("top_ups.complete_time >= ? AND top_ups.complete_time < ?", start.Unix(), start.AddDate(0, 0, 1).Unix()).
+		Group("v.endpoint_id").Scan(&totals).Error; err != nil {
+		return nil, err
+	}
+	receipts := make(map[string]decimal.Decimal, len(totals))
+	for _, total := range totals {
+		receipts[total.EndpointId] = total.Cents
+	}
+	return receipts, nil
+}
+
+type CheckoutPaymentMethods struct {
+	Methods       []map[string]string
+	EpayEnabled   bool
+	HasDailyLimit bool
+}
+
+// AvailablePaymentMethods keeps the configured order and opaque selection IDs
+// without exposing endpoint identifiers, limits or merchant configuration.
+func AvailablePaymentMethods() (CheckoutPaymentMethods, error) {
+	available := CheckoutPaymentMethods{Methods: []map[string]string{}}
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		methods, err := epayPaymentMethods(tx)
+		if err != nil {
+			return err
+		}
+		var ids []string
+		for _, method := range methods {
+			if IsEpayPaymentMethod(method["type"]) {
+				ids = append(ids, method["epay_endpoint_id"])
+			}
+		}
+		endpoints, err := epayCheckoutEndpoints(tx, ids, time.Now())
+		if err != nil {
+			return err
+		}
+		for _, method := range methods {
+			if method["type"] == "" {
+				continue
+			}
+			mapi := false
+			if IsEpayPaymentMethod(method["type"]) {
+				endpoint := endpoints[method["epay_endpoint_id"]]
+				if endpoint == nil {
+					continue
+				}
+				if endpoint.DailyLimitCents > 0 {
+					available.HasDailyLimit = true
+				}
+				if endpoint.OverLimit {
+					continue
+				}
+				available.EpayEnabled = true
+				mapi = endpoint.Mapi
+			}
+			method["id"] = EpayPaymentMethodKey(method)
+			delete(method, "epay_endpoint_id")
+			method["mapi"] = strconv.FormatBool(mapi)
+			available.Methods = append(available.Methods, method)
+		}
+		return nil
+	})
+	return available, err
+}
+
 func ResolveEpayPaymentMethod(selection string) (*EpayEndpointVersion, error) {
 	version, _, err := ResolveEpayPaymentSelection(selection)
 	return version, err
@@ -340,12 +509,8 @@ func ResolveEpayPaymentSelection(selection string) (*EpayEndpointVersion, string
 	var version EpayEndpointVersion
 	var selectedType string
 	err := DB.Transaction(func(tx *gorm.DB) error {
-		var option Option
-		if err := tx.Where(commonKeyCol+" = ?", "PayMethods").First(&option).Error; err != nil {
-			return err
-		}
-		var methods []map[string]string
-		if err := common.UnmarshalJsonStr(option.Value, &methods); err != nil {
+		methods, err := epayPaymentMethods(tx)
+		if err != nil {
 			return err
 		}
 		var selected map[string]string
@@ -372,12 +537,17 @@ func ResolveEpayPaymentSelection(selection string) (*EpayEndpointVersion, string
 			return errors.New("支付方式不存在")
 		}
 		selectedType = selected["type"]
-		var endpoint EpayEndpoint
-		if err := tx.Where("id = ? AND enabled = ?", selected["epay_endpoint_id"], true).First(&endpoint).Error; err != nil {
+		id := selected["epay_endpoint_id"]
+		endpoints, err := epayCheckoutEndpoints(tx, []string{id}, time.Now())
+		if err != nil {
+			return err
+		}
+		endpoint := endpoints[id]
+		if endpoint == nil {
 			return errors.New("支付服务不可用")
 		}
-		if endpoint.Id != selected["epay_endpoint_id"] {
-			return ErrPaymentMethodMismatch
+		if endpoint.OverLimit {
+			return ErrEpayDailyLimitExceeded
 		}
 		return tx.Where("id = ? AND endpoint_id = ?", endpoint.VersionId, endpoint.Id).First(&version).Error
 	})

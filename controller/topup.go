@@ -28,11 +28,16 @@ import (
 func GetTopUpInfo(c *gin.Context) {
 	complianceConfirmed := operation_setting.IsPaymentComplianceConfirmed()
 
-	// 获取支付方式
-	payMethods := enabledEpayMethods()
-	if !complianceConfirmed {
-		payMethods = []map[string]string{}
+	checkout := model.CheckoutPaymentMethods{Methods: []map[string]string{}}
+	if complianceConfirmed {
+		methods, err := model.AvailablePaymentMethods()
+		if err != nil {
+			logger.LogError(c.Request.Context(), common.LogText("Failed to load payment methods: %s", err.Error()))
+		} else {
+			checkout = methods
+		}
 	}
+	payMethods := checkout.Methods
 
 	// 如果启用了 Stripe 支付，添加到支付方法列表
 	if isStripeTopUpEnabled() {
@@ -100,7 +105,8 @@ func GetTopUpInfo(c *gin.Context) {
 	}
 
 	data := gin.H{
-		"enable_online_topup":              isEpayTopUpEnabled(),
+		"enable_online_topup":              checkout.EpayEnabled,
+		"epay_daily_limit_enabled":         checkout.HasDailyLimit,
 		"enable_stripe_topup":              isStripeTopUpEnabled(),
 		"enable_creem_topup":               isCreemTopUpEnabled(),
 		"enable_waffo_topup":               enableWaffo,
@@ -319,6 +325,10 @@ func RequestEpay(c *gin.Context) {
 
 	version, paymentType, err := model.ResolveEpayPaymentSelection(req.PaymentMethod)
 	if err != nil {
+		if errors.Is(err, model.ErrEpayDailyLimitExceeded) {
+			paymentError(c, err)
+			return
+		}
 		c.JSON(http.StatusOK, gin.H{"message": "error", "data": "支付服务不可用"})
 		return
 	}

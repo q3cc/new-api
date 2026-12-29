@@ -80,8 +80,7 @@ export function Wallet(props: WalletProps) {
   const topUpPromotion = useTopUpPromotion()
   const [topupAmount, setTopupAmount] = useState(0)
   const [selectedPreset, setSelectedPreset] = useState<number | null>(null)
-  const [selectedPaymentMethod, setSelectedPaymentMethod] =
-    useState<PaymentMethod>()
+  const [paymentChoice, setPaymentChoice] = useState<PaymentMethod>()
   const [selectedWaffoMethodIndex, setSelectedWaffoMethodIndex] = useState<
     number | null
   >(null)
@@ -98,7 +97,12 @@ export function Wallet(props: WalletProps) {
 
   const { status } = useStatus()
   const { currency } = useSystemConfig()
-  const { topupInfo, presetAmounts, loading: topupLoading } = useTopupInfo()
+  const {
+    topupInfo,
+    presetAmounts,
+    loading: topupLoading,
+    refetch: refreshMethods,
+  } = useTopupInfo()
 
   // Calculate effective exchange rate - when display type is USD, use rate of 1
   const effectiveUsdExchangeRate = useMemo(() => {
@@ -180,6 +184,22 @@ export function Wallet(props: WalletProps) {
     }
   }, [topupInfo, calculatePaymentAmount])
 
+  // Recheck the selected binding if availability changes during confirmation.
+  const selectedPaymentMethod = paymentChoice?.id
+    ? topupInfo?.pay_methods.find((method) => method.id === paymentChoice.id)
+    : paymentChoice
+  useEffect(() => {
+    if (confirmDialogOpen && !selectedPaymentMethod) {
+      setConfirmDialogOpen(false)
+      setPaymentChoice(undefined)
+    }
+  }, [confirmDialogOpen, selectedPaymentMethod])
+
+  const handlePaid = () => {
+    if (topupInfo?.epay_daily_limit_enabled) void refreshMethods()
+    void fetchUser()
+  }
+
   // Get current payment type (selected or default)
   const getCurrentPaymentType = useCallback(() => {
     return selectedPaymentMethod?.type || getDefaultPaymentType(topupInfo)
@@ -201,7 +221,7 @@ export function Wallet(props: WalletProps) {
 
   // Handle payment method selection
   const handlePaymentMethodSelect = async (method: PaymentMethod) => {
-    setSelectedPaymentMethod(method)
+    setPaymentChoice(method)
     setSelectedWaffoMethodIndex(null)
     setPaymentLoading(method.id || method.type)
 
@@ -240,6 +260,8 @@ export function Wallet(props: WalletProps) {
     if (success) {
       setConfirmDialogOpen(false)
       await fetchUser()
+    } else if (topupInfo?.epay_daily_limit_enabled) {
+      void refreshMethods()
     }
   }
 
@@ -293,7 +315,7 @@ export function Wallet(props: WalletProps) {
     index: number
   ) => {
     const loadingKey = `waffo-${index}`
-    setSelectedPaymentMethod({
+    setPaymentChoice({
       name: method.name,
       type: PAYMENT_TYPES.WAFFO,
       icon: method.icon,
@@ -381,7 +403,7 @@ export function Wallet(props: WalletProps) {
                 topupInfo={topupInfo}
                 onAvailabilityChange={handleSubscriptionAvailabilityChange}
                 userQuota={user?.quota}
-                onPurchaseSuccess={fetchUser}
+                onPurchaseSuccess={handlePaid}
               />
             </div>
 
@@ -399,7 +421,7 @@ export function Wallet(props: WalletProps) {
       </SectionPageLayout>
 
       <PaymentConfirmDialog
-        open={confirmDialogOpen}
+        open={confirmDialogOpen && !!selectedPaymentMethod}
         onOpenChange={setConfirmDialogOpen}
         onConfirm={handlePaymentConfirm}
         topupAmount={topupAmount}
@@ -421,7 +443,7 @@ export function Wallet(props: WalletProps) {
         onPaid={() => {
           toast.success(t('Payment received. Your balance has been updated.'))
           setEpayMapiPayment(null)
-          void fetchUser()
+          handlePaid()
         }}
       />
 
@@ -436,7 +458,7 @@ export function Wallet(props: WalletProps) {
       <BillingHistoryDialog
         open={billingDialogOpen}
         onOpenChange={setBillingDialogOpen}
-        onPaid={() => void fetchUser()}
+        onPaid={handlePaid}
       />
 
       <CreemConfirmDialog

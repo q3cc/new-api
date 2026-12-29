@@ -41,7 +41,7 @@ func setupEpayCallbackDatabase(t *testing.T, db *gorm.DB, dialect common.Databas
 	t.Setenv("LOG_SQL_DSN", "")
 	model.DB, model.LOG_DB = db, db
 	common.SetDatabaseTypes(dialect, dialect)
-	require.NoError(t, db.AutoMigrate(&model.Option{}, &model.EpayEndpoint{}, &model.EpayEndpointVersion{}, &model.TopUp{}, &model.SubscriptionOrder{}, &model.SubscriptionPlan{}, &model.User{}, &model.UserSubscription{}, &model.Log{}))
+	require.NoError(t, db.AutoMigrate(&model.Option{}, &model.EpayEndpoint{}, &model.EpayEndpointVersion{}, &model.TopUp{}, &model.SubscriptionOrder{}, &model.SubscriptionPlan{}, &model.User{}, &model.UserSubscription{}, &model.Log{}, &model.SystemTask{}))
 	require.NoError(t, model.InitLogDB())
 	t.Cleanup(func() {
 		common.RedisEnabled = priorRedis
@@ -329,6 +329,105 @@ func TestEpaySameTypeSelectionsAndOrderIsolation(t *testing.T) {
 		router.ServeHTTP(rejected, httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"amount":2,"plan_id":900,"payment_method":"alipay"}`)))
 		assert.NotContains(t, rejected.Body.String(), `"message":"success"`)
 	}
+}
+
+func TestEpayDailyLimitHidesAllServiceMethodsAndRejectsStaleOrders(t *testing.T) {
+	a, _ := setupEpayCallbackTest(t)
+	confirmPaymentComplianceForTest(t)
+	oldAddress := system_setting.ServerAddress
+	system_setting.ServerAddress = "https://api.example.com"
+	t.Cleanup(func() { system_setting.ServerAddress = oldAddress })
+	require.NoError(t, model.DB.Create(&model.EpayEndpoint{
+		Id: "a", Enabled: true, VersionId: a.Id, DailyLimitCents: 50_000,
+	}).Error)
+	require.NoError(t, model.DB.Create(&model.Option{Key: "PayMethods", Value: `[
+		{"name":"Alipay","type":"alipay","epay_endpoint_id":"a"},
+		{"name":"WeChat","type":"wxpay","epay_endpoint_id":"a"},
+		{"name":"Stripe","type":"stripe"}
+	]`}).Error)
+	now := common.GetTimestamp()
+	require.NoError(t, model.DB.Create(&[]model.TopUp{
+		{TradeNo: "paid", PaymentProvider: model.PaymentProviderEpay, EpayVersionId: a.Id, Money: 500, EpayMoney: "500.00", Status: common.TopUpStatusSuccess, CompleteTime: now},
+		{TradeNo: "failed", PaymentProvider: model.PaymentProviderEpay, EpayVersionId: a.Id, Money: 20, Status: common.TopUpStatusFailed, CompleteTime: now},
+		{TradeNo: "pending", PaymentProvider: model.PaymentProviderEpay, EpayVersionId: a.Id, Money: 30, Status: common.TopUpStatusPending, CompleteTime: now},
+	}).Error)
+	router := gin.New()
+	router.Use(func(c *gin.Context) { c.Set("id", 900); c.Next() })
+	router.GET("/info", GetTopUpInfo)
+	router.GET("/admin", GetEpayConfig)
+	router.POST("/wallet", RequestEpay)
+	router.POST("/subscription", SubscriptionRequestEpay)
+	type listing struct {
+		Data struct {
+			Enabled       bool                `json:"enable_online_topup"`
+			HasDailyLimit bool                `json:"epay_daily_limit_enabled"`
+			Methods       []map[string]string `json:"pay_methods"`
+		} `json:"data"`
+	}
+	getInfo := func() listing {
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/info", nil))
+		assert.NotContains(t, response.Body.String(), `"today_collected"`)
+		var info listing
+		require.NoError(t, common.Unmarshal(response.Body.Bytes(), &info))
+		return info
+	}
+	info := getInfo()
+	require.True(t, info.Data.Enabled)
+	require.GreaterOrEqual(t, len(info.Data.Methods), 3)
+	assert.Equal(t, "alipay", info.Data.Methods[0]["type"])
+	assert.Equal(t, "wxpay", info.Data.Methods[1]["type"])
+	assert.NotContains(t, info.Data.Methods[0], "epay_endpoint_id")
+	assert.NotContains(t, info.Data.Methods[0], "daily_limit")
+	selection := info.Data.Methods[0]["id"]
+	require.NotEmpty(t, selection)
+	create := func(path string) string {
+		response := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(fmt.Sprintf(`{"amount":600,"plan_id":900,"payment_method":%q}`, selection)))
+		req.Header.Set("Content-Type", "application/json")
+		router.ServeHTTP(response, req)
+		return response.Body.String()
+	}
+	// At exactly 500 the incoming amounts do not affect either purchase.
+	assert.Contains(t, create("/wallet"), `"message":"success"`)
+	assert.Contains(t, create("/subscription"), `"message":"success"`)
+	require.NoError(t, model.DB.Create(&model.TopUp{
+		TradeNo: "extra-cent", PaymentProvider: model.PaymentProviderEpay, EpayVersionId: a.Id,
+		Money: 0.01, EpayMoney: "0.01", Status: common.TopUpStatusSuccess, CompleteTime: now,
+	}).Error)
+	hidden := getInfo()
+	assert.False(t, hidden.Data.Enabled)
+	assert.True(t, hidden.Data.HasDailyLimit)
+	require.NotEmpty(t, hidden.Data.Methods)
+	assert.Equal(t, "stripe", hidden.Data.Methods[0]["type"])
+	for _, method := range hidden.Data.Methods {
+		assert.False(t, model.IsEpayPaymentMethod(method["type"]))
+	}
+	// The service stays in the admin list with its actual uncapped receipts.
+	admin := httptest.NewRecorder()
+	router.ServeHTTP(admin, httptest.NewRequest(http.MethodGet, "/admin", nil))
+	var config struct {
+		Data struct {
+			TodayCollected map[string]float64         `json:"today_collected"`
+			Endpoints      []model.EpayEndpointConfig `json:"endpoints"`
+		} `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(admin.Body.Bytes(), &config))
+	require.Len(t, config.Data.Endpoints, 1)
+	assert.Equal(t, 500.0, config.Data.Endpoints[0].DailyLimit)
+	assert.Equal(t, 500.01, config.Data.TodayCollected["a"])
+	assert.NotContains(t, admin.Body.String(), a.SecretKey)
+	for _, path := range []string{"/wallet", "/subscription"} {
+		assert.Contains(t, create(path), model.ErrEpayDailyLimitExceeded.Key)
+	}
+	var pending []model.SubscriptionOrder
+	require.NoError(t, model.DB.Find(&pending).Error)
+	require.Len(t, pending, 1)
+	require.NoError(t, model.CompleteSubscriptionOrder(pending[0].TradeNo, "", model.PaymentProviderEpay, "alipay",
+		model.EpayVerification{VersionId: a.Id, Method: "alipay", Money: "9.99"}))
+	var walletOrders int64
+	require.NoError(t, model.DB.Model(&model.TopUp{}).Where("user_id = ? AND status = ?", 900, common.TopUpStatusPending).Count(&walletOrders).Error)
+	assert.EqualValues(t, 1, walletOrders)
 }
 
 func TestSubscriptionMapiReturnsCodeAndPollsOwnedOrder(t *testing.T) {
